@@ -5,6 +5,7 @@ FROM rust:1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e
 WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY fidelity ./fidelity
 COPY mappings ./mappings
 COPY static ./static
 RUN cargo build --release --locked
