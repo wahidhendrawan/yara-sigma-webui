@@ -204,33 +204,65 @@ fn py_re_escape(c: char, out: &mut String) {
     out.push(c);
 }
 
-/// A YARA regex for a Sigma wildcard string, or None if literal.
-fn wildcard_regex(value: &str) -> Option<String> {
+/// How a Sigma string value is interpreted: literal text (with Sigma escapes
+/// such as `\*`, `\?` and `\\` decoded) or a YARA regex compiled from
+/// unescaped `*` / `?` wildcards.
+enum SigmaStringValue {
+    Literal(String),
+    Wildcard(String),
+}
+
+/// Split a Sigma string value into literal text parts and wildcards. Sigma
+/// escapes `*`, `?` and `\` with a backslash; a backslash before any other
+/// character is kept literally.
+fn sigma_string_value(value: &str) -> SigmaStringValue {
     let chars: Vec<char> = value.chars().collect();
-    let mut result = String::new();
+    let mut literal = String::new();
+    let mut regex = String::new();
     let mut wildcard = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '*' | '?') {
-            py_re_escape(chars[i + 1], &mut result);
+        if c == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '\\' | '*' | '?') {
+                literal.push(next);
+                py_re_escape(next, &mut regex);
+                i += 2;
+                continue;
+            }
+            literal.push('\\');
+            literal.push(next);
+            py_re_escape('\\', &mut regex);
+            py_re_escape(next, &mut regex);
             i += 2;
             continue;
         }
         match c {
             '*' => {
-                result.push_str(".*");
+                regex.push_str(".*");
                 wildcard = true;
             }
             '?' => {
-                result.push('.');
+                regex.push('.');
                 wildcard = true;
             }
-            _ => py_re_escape(c, &mut result),
+            '\\' => {
+                literal.push('\\');
+                py_re_escape('\\', &mut regex);
+            }
+            _ => {
+                literal.push(c);
+                py_re_escape(c, &mut regex);
+            }
         }
         i += 1;
     }
-    wildcard.then_some(result)
+    if wildcard {
+        SigmaStringValue::Wildcard(regex)
+    } else {
+        SigmaStringValue::Literal(literal)
+    }
 }
 
 fn prepare_regex(value: &str, report: &mut Vec<String>, source: &str) -> Option<String> {
@@ -410,15 +442,18 @@ impl Builder {
 
         let (pattern_value, regex) = if has("re") {
             (prepare_regex(&text, &mut self.report, &source)?, true)
-        } else if let Some(wildcard) = wildcard_regex(&text) {
-            let prepared = prepare_regex(&wildcard, &mut self.report, &source)?;
-            warn(
-                &mut self.report,
-                format!("Sigma wildcards from '{source}' were converted to a YARA regex"),
-            );
-            (prepared, true)
         } else {
-            (text, false)
+            match sigma_string_value(&text) {
+                SigmaStringValue::Literal(literal) => (literal, false),
+                SigmaStringValue::Wildcard(wildcard) => {
+                    let prepared = prepare_regex(&wildcard, &mut self.report, &source)?;
+                    warn(
+                        &mut self.report,
+                        format!("Sigma wildcards from '{source}' were converted to a YARA regex"),
+                    );
+                    (prepared, true)
+                }
+            }
         };
 
         let mut yara_modifiers = Vec::new();
@@ -1070,6 +1105,36 @@ mod tests {
             "selection",
         ));
         assert!(report.iter().any(|m| m.contains("invalid regex")));
+    }
+
+    #[test]
+    fn sigma_escapes_decode_to_literal_text() {
+        // Sigma escapes wildcards and backslashes; the reverse converter must
+        // decode them so the YARA text matches the original literal value.
+        let (yara, report) = convert(&rule(
+            "EscapedTest",
+            "  selection:\n    CommandLine: 'a\\*b\\?c\\\\d'",
+            "selection",
+        ));
+        assert!(yara.contains("$s_selection_1 = \"a*b?c\\\\d\" nocase ascii wide"));
+        assert!(!report.iter().any(|m| m.to_lowercase().contains("wildcard")));
+
+        // A backslash before a non-special character is literal in Sigma too.
+        let (yara, _) = convert(&rule(
+            "BackslashTest",
+            "  selection:\n    CommandLine: 'C:\\\\Windows\\\\System32'",
+            "selection",
+        ));
+        assert!(yara.contains("$s_selection_1 = \"C:\\\\Windows\\\\System32\" nocase ascii wide"));
+
+        // An unescaped wildcard is still compiled into a regex.
+        let (yara, report) = convert(&rule(
+            "MixedTest",
+            "  selection:\n    CommandLine: 'a\\*b*c'",
+            "selection",
+        ));
+        assert!(yara.contains("= /a\\*b.*c/ nocase ascii wide"));
+        assert!(report.iter().any(|m| m.to_lowercase().contains("wildcard")));
     }
 
     #[test]

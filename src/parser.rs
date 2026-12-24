@@ -389,6 +389,14 @@ pub fn parse_yara_rule(
     })
 }
 
+/// Name of the first rule found in `text`, without parsing the body.
+pub fn rule_name(text: &str) -> Option<String> {
+    let text = strip_comments(text);
+    NAME_RE
+        .captures(&text)
+        .map(|captures| captures[1].to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +487,12 @@ rule Flags {
         let text =
             format!("{BASIC}\nrule Second {{\n strings:\n  $a=\"x\"\n condition:\n  $a\n}}\n");
         assert_eq!(split_rules(&text).len(), 2);
+        assert_eq!(rule_name(BASIC), Some("TestRule".to_string()));
+        assert_eq!(
+            rule_name("rule Second { condition: true }"),
+            Some("Second".to_string())
+        );
+        assert_eq!(rule_name("not a yara rule"), None);
     }
 
     #[test]

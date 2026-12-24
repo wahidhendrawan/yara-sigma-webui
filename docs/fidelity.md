@@ -9,18 +9,28 @@ in the fine print.
 # The built-in corpus (14 rules, 42 patterns), human-readable
 yar2sig fidelity
 
-# Machine-readable report
+# Machine-readable report (schema 1.1)
 yar2sig fidelity --format json
 
 # Gate a pull request: exit 1 when the score drops below 75
 yar2sig fidelity --min-score 75
 
-# Measure a public corpus you already have checked out
-yar2sig fidelity --corpus ../YARA-Rules/rules --pipeline sysmon --min-score 60
+# Fetch a pinned public corpus, then measure it (YARA-Rules/rules by default)
+scripts/fetch-public-corpus.sh --dest .corpus/yara-rules
+yar2sig fidelity --corpus .corpus/yara-rules --pipeline sysmon --min-score 40
 ```
 
-CI runs `yar2sig fidelity --min-score 75` on every push and pull request, and
-the CLI smoke test runs it against the release binary.
+`--corpus` accepts a file or a directory; `.yar` and `.yara` files are read in
+path order, and a file with several rules is split into one measurement per
+rule. A rule that cannot be parsed under the safety limits (for example more
+than 500 patterns or a pattern over 10,000 characters) is listed under
+`skipped` and left out of the score instead of aborting the whole corpus.
+
+CI runs the embedded benchmark with `--min-score 75` on every push and pull
+request, and a second job downloads the pinned public corpus and runs it with
+`--min-score 40`. Both jobs publish text and JSON reports as workflow artifacts
+(`fidelity-embedded-report` and `fidelity-public-report`); the CLI smoke test
+runs the embedded benchmark against the release binary.
 
 ## What it measures
 
@@ -53,6 +63,17 @@ or [Neo23x0/signature-base](https://github.com/Neo23x0/signature-base).
 The corpus deliberately contains one rule for each construct below, so the
 report cannot read as a perfect score and every known gap has a witness.
 
+### Public corpus
+
+[`scripts/fetch-public-corpus.sh`](../scripts/fetch-public-corpus.sh) downloads
+[YARA-Rules/rules](https://github.com/Yara-Rules/rules) at the pinned commit
+`0f93570194a80d2f2032869055808b0ddcdfb360` (2026-12-24) into
+`.corpus/yara-rules`. YARA-Rules/rules is licensed under GPL-2.0; the rules are
+downloaded at test time and are not part of this repository. The script accepts
+`--dest`, `--pin` and `--repo` so another corpus can be pinned the same way,
+and the same `--corpus` flag reads a local checkout of any corpus. Check the
+licence of a corpus before redistributing it or its rules.
+
 ### YARA string modifiers
 
 | YARA modifier | Mapped to | Class |
@@ -67,10 +88,17 @@ report cannot read as a perfect score and every known gap has a witness.
 | `xor` | — | **not mapped** |
 | `base64("custom")` | — (Sigma encodes the standard alphabet) | **not mapped** |
 | regex flags `i`, `m`, `s` | `\|re\|i`, `\|re\|m`, `\|re\|s` | mapped |
+| text case sensitivity (YARA default) | — | **not mapped** (see known limits) |
 | `ascii wide` together | only the ASCII form is emitted | approximated |
 | `wide` on non-ASCII text | — | approximated |
 | `base64` + `base64wide` together | only the standard base64 form | approximated |
 | hex strings | emitted as a hash/byte pattern warning; Sigma cannot match raw bytes | approximate |
+
+Text patterns are also escaped for Sigma: `\`, `*` and `?` are written with a
+leading backslash so they match literally instead of acting as Sigma wildcards
+or escapes. The reverse converter decodes the same escapes, so a text pattern
+containing `*`, `?` or a backslash survives the round trip unchanged. Regex
+values (`|re`) are passed through untouched.
 
 ### Condition constructs
 
@@ -79,25 +107,43 @@ Expressed exactly:
 - `any of them`, `1 of them` -> `or` over every selection
 - `all of them` -> `and` over every selection (a multi-field selection stays
   its own `1 of selN_*` group)
-- a flat boolean over declared `$strings` with `and`, `or` and `not`, for
-  example `$a and not $b` or `$a or $b or $c`
+- a boolean over declared `$strings` with `and`, `or`, `not`, parentheses and
+  nesting, for example `$a and not $b`, `$a or $b or $c`, or
+  `$a and ($b or $c)`
+- wildcard selectors and selector lists: `1 of ($a*)`, `all of ($a*)`,
+  `1 of ($a, $b)`
+- `N of them` / `N of (...)` with `N > 1`: YARA means "at least N", so the
+  emitter expands the condition into the OR of every N-combination. `2 of them`
+  over four strings becomes the six pairs; `all of`-style expansion still
+  applies when `N` equals the set size.
 
 Approximated (the emitter falls back to `any`/`all` and adds a warning):
 
-- parenthesised expressions: `$a and ($b or $c)`
-- wildcard selectors: `1 of ($a*)`, `all of ($a*)`
-- `N of them` with `N > 1` (Sigma has no such quantifier)
+- count expansions that would need more than 64 terms (`6 of them` over 12
+  strings, for example); Sigma's own condition language only has `1`/`any`/`all`
+  quantifiers, so `N of` has to be expanded
 - `filesize`, `at`, `in`, integer reads (`uint16(0)`, ...), `entrypoint`
 - occurrence counts and offsets: `#a > 2`, `@a`, `!a`
 - `for any` / `for all` loops and `matches`
+- rules with an empty or otherwise unparseable condition (some public rule
+  files contain these)
 
 ### Round trip and backends
 
 The round trip converts the emitted Sigma rule back with the best-effort
 Sigma -> YARA converter (`yar2sig reverse`) and checks the reversed rule parses
-and keeps every text pattern. A text pattern containing `*` or `?` is read as a
-Sigma wildcard and comes back as a YARA regex, so it is not counted as
-preserved; the report shows the values recalled against expected.
+and keeps every text pattern. Because the emitter escapes Sigma's wildcards and
+backslash, and the reverse converter decodes the same escapes, text values come
+back as literal YARA text. A text value that still contains an unescaped Sigma
+wildcard (for example from a hand-written Sigma rule) is read as a wildcard and
+comes back as a YARA regex, so it is not counted as preserved; the report shows
+the values recalled against expected.
+
+On the embedded corpus every text value survives (37 of 37). On the public
+corpus the small gap (14,359 of 14,644 values; 12,911 of 12,920 measured rules)
+comes from non-ASCII strings emitted as `\xHH` byte escapes, which the parser
+maps byte-wise, and from rules whose reverse conversion hits the 500-pattern
+limit.
 
 The per-backend section generates the fallback query for all seven backends:
 Elastic, Splunk, Kusto, QRadar, Carbon Black, SentinelOne and CrowdStrike. It
@@ -116,18 +162,15 @@ same on the other pipelines except for the mapped fields):
 YARA -> Sigma fidelity: 14 rules, 42 patterns (pipeline sysmon)
   patterns: 34 exact (81%), 8 approximate (19%), 0 unmapped (0%)
     text 37 / regex 3 / hex 2
-  conditions: 8 of 14 exact (57%); 6 approximated
-  round trip (Sigma -> YARA): 13 of 14 rules parse and keep every text pattern (36 of 37 values)
+  conditions: 11 of 14 exact (79%); 3 approximated
+  round trip (Sigma -> YARA): 14 of 14 rules parse and keep every text pattern (37 of 37 values)
   modifiers mapped: base64 1, dotall 1, nocase 7, wide 3
   modifiers not mapped: fullword 1, xor 1
   approximations:
     1 x ascii and wide together: only the ASCII form is emitted
   conditions not expressed exactly:
     1 x #note > 1 and all of them
-    1 x $key and ($reg or $sch)
     1 x $pool at 0 or $wallet
-    1 x 1 of ($a*)
-    1 x 2 of them
     1 x filesize < 2MB and all of them
   condition constructs seen: N of them (N > 1), at, filesize, occurrence count (#), parentheses, wildcard selector (of (...))
   backends (fallback queries; sigma-cli not run):
@@ -139,37 +182,88 @@ YARA -> Sigma fidelity: 14 rules, 42 patterns (pipeline sysmon)
     sentinelone    SentinelOne Deep Visibility            14/14 rules, 42/42 patterns
     crowdstrike    CrowdStrike Falcon                     14/14 rules, 42/42 patterns
   native conversion available: sigma-cli on PATH
-  components: patterns 81%, conditions 57%, round trip 93%, backends 100%
-  fidelity score: 79/100
+  components: patterns 81%, conditions 79%, round trip 100%, backends 100%
+  fidelity score: 86/100
 ```
 
 `native conversion available` depends on the machine; `sigma-cli` is not run
 by the benchmark either way.
 
+## Public corpus result
+
+Measured on YARA-Rules/rules at commit
+`0f93570194a80d2f2032869055808b0ddcdfb360` with the `sysmon` pipeline. This is
+the report CI publishes as the `fidelity-public-report` artifact:
+
+```
+YARA -> Sigma fidelity: 12923 rules (12920 measured, 3 skipped), 26886 patterns (pipeline sysmon)
+  patterns: 6523 exact (24%), 20363 approximate (76%), 0 unmapped (0%)
+    text 14644 / regex 326 / hex 11916
+  conditions: 1958 of 12920 exact (15%); 10962 approximated
+  round trip (Sigma -> YARA): 12911 of 12920 rules parse and keep every text pattern (14359 of 14644 values)
+  modifiers mapped: nocase 1919, wide 1552
+  modifiers not mapped: fullword 5747, wide 140
+  approximations:
+    2505 x ascii and wide together: only the ASCII form is emitted
+  condition constructs seen: N of them (N > 1), at, filesize, for loop, in, integer read, occurrence count (#), occurrence length (!), occurrence offset (@), parentheses, wildcard selector (of (...))
+  skipped rules: 3
+    malware/MALW_Furtim.yar#_84b76d..._0: Rule exceeds maximum pattern count (500)
+    malware/MALW_Furtim.yar#_370c43..._1: Rule exceeds maximum pattern count (500)
+    utils/suspicious_strings.yar#Obfuscated_Strings: Rule exceeds maximum pattern count (500)
+  backends (fallback queries; sigma-cli not run):
+    elasticsearch  Elastic (Lucene/KQL)                   12920/12920 rules, 26886/26886 patterns
+    splunk         Splunk SPL                             12920/12920 rules, 26886/26886 patterns
+    kusto          Microsoft Sentinel / Defender (KQL)    12920/12920 rules, 26886/26886 patterns
+    qradar         IBM QRadar AQL                         12920/12920 rules, 26886/26886 patterns
+    carbonblack    VMware Carbon Black                    12920/12920 rules, 26886/26886 patterns
+    sentinelone    SentinelOne Deep Visibility            12920/12920 rules, 26886/26886 patterns
+    crowdstrike    CrowdStrike Falcon                     12920/12920 rules, 26886/26886 patterns
+  components: patterns 24%, conditions 15%, round trip 100%, backends 100%
+  fidelity score: 45/100
+```
+
+The public score is much lower than the embedded score because YARA-Rules/rules
+is a file and memory scanning corpus, not a log-event corpus: 11,916 of its
+26,886 patterns are hex, 9,159 conditions use `at`, 5,747 patterns carry
+`fullword` and 2,505 combine `ascii wide`. Sigma has no equivalent for those
+constructs, so the score measures structural loss, not detection quality. The
+`--min-score 40` gate on the public job only catches regressions on the pinned
+commit; the embedded `--min-score 75` gate is the stricter one.
+
 ## Known semantic limits
 
 - **Case sensitivity.** YARA text strings are case-sensitive by default; Sigma
-  string matching is case-insensitive by default. Adding `|cased` to every text
-  selection would be closer to YARA, but three of the four native backends
-  (Elasticsearch Lucene, Kusto, QRadar) do not implement case-sensitive
-  matching, so their native conversion would fail and fall back. `nocase`
-  strings, and regexes without `i`, are therefore the only case-exact ones.
+  string matching is case-insensitive by default. `|cased` is not emitted: the
+  Elasticsearch Lucene and Splunk backends pinned in `requirements.txt` do not
+  define case-sensitive expressions, so a `|cased` selection would fail native
+  conversion and fall back, and the fallback queries are case-insensitive for
+  most backends as well. Selective per-backend case sensitivity (for example
+  `contains_cs` for Kusto or `LIKE` for QRadar in the fallback queries) is left
+  as a documented gap. `nocase` strings, and regexes without `i`, are therefore
+  the only case-exact ones.
 - **Byte semantics.** YARA matches bytes in files; Sigma matches fields in log
   events. Hex patterns, `filesize`, `at`, `in` and integer reads have no
   direct equivalent; they are emitted with a warning or approximated.
-- **Wildcards in text values.** Sigma reads `*` and `?` inside values as
-  wildcards; a YARA text string containing them is not escaped, so its Sigma
-  selection matches more broadly and the round trip sees it as a wildcard.
+- **Sigma escape semantics.** Text values are escaped (`\*`, `\?`, `\\`) so
+  Sigma matches the YARA bytes literally; the reverse converter decodes the
+  same escapes. Round trip is complete for the embedded corpus. Non-ASCII text
+  is emitted as `\xHH` byte escapes and currently does not survive the parser
+  byte-wise, and the reverse converter's 500-pattern limit truncates the
+  largest rules; both account for the public-corpus round-trip gap.
 - **Conditions.** The exact subset is listed above. A condition outside it is
   joined as `any`/`all` of the declared patterns and flagged with a warning;
-  the round trip does not prove the boolean expression is preserved.
+  the round trip does not prove the boolean expression is preserved. Count
+  expansions are capped at 64 terms so a large `N of ...` stays approximate
+  rather than generating a huge condition.
 - **Backends.** The benchmark covers fallback query generation, not native
   `sigma-cli` output or per-backend field mapping. Each backend's fallback
   field is fixed by `src/backends.rs`.
 - **Corpus.** Fourteen rules are a coverage check, not a statistical sample of
   real rulesets; use `--corpus` with a public corpus for a larger measurement,
   and read the report as a list of mapped and unmapped constructs rather than
-  as a recall estimate.
+  as a recall estimate. A public corpus is measured rule by rule, rules beyond
+  the parser limits are listed under `skipped`, and third-party rules are not
+  redistributed with this repository.
 
 ## Library API
 
@@ -178,9 +272,11 @@ use yar2sig::fidelity::{embedded_corpus, run};
 
 let report = run(&embedded_corpus(), "sysmon", "embedded")?;
 println!("{}", report.to_text());
-let json = report.to_json();
+let json = report.to_json(); // schema_version 1.1: corpus.measured_rules, skipped[]
 ```
 
-`load_corpus(path)` reads a file or directory of `.yar` / `.yara` files,
-`condition_exact` and `map_pattern` in `yar2sig::emitter` expose the per-rule
-classification the report is built from.
+`load_corpus(path)` reads a file or directory of `.yar` / `.yara` files and
+splits multi-rule files into one entry per rule; `FidelityReport` exposes
+`measured` and `skipped`. `condition_exact` and `map_pattern` in
+`yar2sig::emitter` expose the per-rule classification the report is built
+from.

@@ -25,6 +25,22 @@ versioning follows [SemVer](https://semver.org/).
   corpus is 14 representative rules under `fidelity/corpus/` (one for each construct, including the
   ones with no equivalent); `--corpus` measures a public corpus instead. CI runs the benchmark with
   `--min-score 75` on every push and pull request. See [`docs/fidelity.md`](docs/fidelity.md).
+- **Public corpus benchmark** — `scripts/fetch-public-corpus.sh` downloads YARA-Rules/rules at a
+  pinned commit (test time only, not redistributed), and a second CI job measures it with
+  `--min-score 40` rule by rule. `--corpus` now splits multi-rule files into one measurement per
+  rule and reports rules beyond the parser limits under `skipped` instead of aborting the run.
+  Both the embedded and public text/JSON reports are published as workflow artifacts
+  (`fidelity-embedded-report`, `fidelity-public-report`); the JSON schema is 1.1.
+- **Exact condition rewriting for parentheses, selectors and counts** — `$a and ($b or $c)`,
+  `1 of ($a*)`, `all of ($a*)`, selector lists and `N of them` / `N of (...)` (`N > 1`, YARA's
+  "at least N") now become exact Sigma conditions. Counts expand into the OR of every
+  N-combination when that stays within 64 terms; larger expansions remain approximated with a
+  warning. `filesize`, `at`, `in`, occurrence counts, integer reads, loops and `matches` keep the
+  previous approximation.
+- **Literal Sigma text** — text pattern values escape Sigma's wildcards and escape character
+  (`\*`, `\?`, `\\`) so YARA strings containing `*`, `?` or a backslash match literally and
+  survive the YARA → Sigma → YARA round trip; the reverse converter decodes the same escapes.
+  Regex values (`|re`) are passed through unchanged.
 
 ### Changed
 - **YARA → Sigma conversion fidelity**
@@ -33,11 +49,16 @@ versioning follows [SemVer](https://semver.org/).
     case-insensitive matching, and regex flags `i`/`m`/`s` → `|re|i`/`|re|m`/`|re|s`. `ascii` and
     `private` are recognised as no-ops; `xor`, `fullword`, a custom base64 alphabet and `ascii wide`
     together are reported with a warning instead of being silently dropped.
-  - Conditions over `$strings` with `and` / `or` / `not` (`$a and not $b`, `$a or $b or $c`) and
-    `any of them` / `all of them` / `1 of them` are rewritten into the exact Sigma condition
-    instead of being joined by the rule's `any` / `all` sense. A condition outside that subset
-    (parentheses, `1 of ($a*)`, `N of them`, `filesize`, `at`, `in`, counts) keeps the previous
-    approximation and now always carries a warning.
+  - Conditions over `$strings` with `and` / `or` / `not`, parentheses, `any of them` /
+    `all of them` / `1 of them`, wildcard selectors (`1 of ($a*)`, `all of ($a*)`, selector
+    lists) and `N of them` / `N of (...)` are rewritten into the exact Sigma condition instead
+    of being joined by the rule's `any` / `all` sense. A condition outside that subset
+    (`filesize`, `at`, `in`, occurrence counts, integer reads, loops, `matches`, oversized count
+    expansions) keeps the previous approximation and now always carries a warning.
+  - Embedded fidelity score is now 86/100 (was 79): conditions 79% (was 57%) and round trip 100%
+    (was 93%); patterns 81% and backends 100% are unchanged. The public YARA-Rules/rules score is
+    45/100 over 12,920 measured rules (3 skipped). The embedded `--min-score 75` gate is
+    unchanged.
 
 ## [4.0.0] - 2026-11-08
 
