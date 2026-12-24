@@ -2,20 +2,29 @@ name-template: 'v$NEXT_PATCH_VERSION'
 tag-template: 'v$NEXT_PATCH_VERSION'
 categories:
   - title: '🚀 Features'
-    labels: ['feat', 'feature', 'enhancement']
+    when:
+      labels: ['feat', 'feature', 'enhancement']
   - title: '🐛 Bug Fixes'
-    labels: ['fix', 'bugfix', 'bug']
+    when:
+      labels: ['fix', 'bugfix', 'bug']
   - title: '🧰 Maintenance'
-    labels: ['chore', 'ci', 'dependencies', 'refactor']
-change-template: '- $TITLE (#$NUMBER)'
-version-resolver:
-  major:
-    labels: ['major', 'breaking']
-  minor:
-    labels: ['minor', 'feature']
-  patch:
-    labels: ['patch', 'fix', 'chore', 'dependencies']
-  default: patch
+    when:
+      labels: ['chore', 'ci', 'dependencies', 'refactor']
+  - type: 'version-resolver'
+    semver-increment: 'major'
+    when:
+      labels: ['major', 'breaking']
+  - type: 'version-resolver'
+    semver-increment: 'minor'
+    when:
+      labels: ['minor', 'feature']
+  - type: 'version-resolver'
+    semver-increment: 'patch'
+    when:
+      labels: ['patch', 'fix', 'chore', 'dependencies']
+  - type: 'version-resolver'
+    semver-increment: 'patch'
+change-template: '- $CHANGE_TITLE ($CHANGE_REFERENCE)'
 template: |
   ## Changes
   $CHANGES
