@@ -41,6 +41,7 @@ re!(
     MODIFIER_RE,
     r"(?i)\b(?:ascii|wide|nocase|fullword|xor|base64|base64wide|private)\b"
 );
+re!(CUSTOM_BASE64_RE, r"(?i)\b(?:base64|base64wide)\s*\(");
 re!(INT_RE, r"^-?\d+$");
 re!(WS_RE, r"\s+");
 re!(ALL_OF_RE, r"(?i)\ball\s+of\b");
@@ -288,9 +289,24 @@ fn parse_strings(
             )));
         }
         let (kind, value, modifiers) = if let Some(t) = TEXT_RE.captures(raw_value) {
-            ("text", decode_text(&t[1]), parse_modifiers(&t[2]))
+            let mut mods = parse_modifiers(&t[2]);
+            // `base64("custom-alphabet")`: the Sigma base64 modifiers encode
+            // the standard alphabet only.
+            if CUSTOM_BASE64_RE.is_match(&t[2]) {
+                mods.push("base64-custom".to_string());
+            }
+            ("text", decode_text(&t[1]), mods)
         } else if let Some(r) = REGEX_RE.captures(raw_value) {
-            let mut mods = parse_modifiers(&format!("{} {}", &r[2], &r[3]));
+            let mut mods: Vec<String> = r[2]
+                .chars()
+                .map(|flag| match flag {
+                    'i' => "nocase".to_string(),
+                    'm' => "multiline".to_string(),
+                    's' => "dotall".to_string(),
+                    other => format!("flag:{other}"),
+                })
+                .collect();
+            mods.extend(parse_modifiers(&r[3]));
             mods.sort();
             mods.dedup();
             ("regex", r[1].to_string(), mods)
@@ -433,6 +449,25 @@ rule Modded {
         assert_eq!(parsed.strings[2].kind, "hex");
         assert_eq!(parsed.strings[2].value, "4D 5A 90");
         assert_eq!(parsed.strings[2].modifiers, ["ascii"]);
+        // Regex flags become the matching modifiers; custom base64 alphabets
+        // are recorded so the emitter does not map them to standard base64.
+        let flags = parse(
+            r#"
+rule Flags {
+  strings:
+    $a = /cmd\.exe/i
+    $b = /foo/s wide
+    $c = /bar/ix
+    $d = "abc" base64("ZYXWVUTSRQPONMLKJIHGFEDCBA")
+  condition:
+    any of them
+}
+"#,
+        );
+        assert_eq!(flags.strings[0].modifiers, ["nocase"]);
+        assert_eq!(flags.strings[1].modifiers, ["dotall", "wide"]);
+        assert_eq!(flags.strings[2].modifiers, ["flag:x", "nocase"]);
+        assert_eq!(flags.strings[3].modifiers, ["base64", "base64-custom"]);
         assert_eq!(parsed.condition_raw, "$a and $b");
         assert_eq!(parsed.meta["enabled"], true);
         assert_eq!(parsed.meta["score"], 42);

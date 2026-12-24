@@ -34,8 +34,13 @@
 **Reverse converter** (`src/sig2yar.rs`)
 - Best-effort Sigma → YARA: scalar extraction, wildcard/regex handling, boolean condition parsing, explicit warnings
 
+**Fidelity benchmark** (`src/fidelity.rs`, `fidelity/corpus/`)
+- Runs an embedded 14-rule corpus (or `--corpus DIR`) through YARA → Sigma → YARA and every backend's fallback query
+- Reports exact / approximate / unmapped patterns, mapped and unmapped YARA modifiers, exact and approximated condition constructs, round-trip value recall and per-backend coverage
+- Weighted score (patterns 45%, conditions 25%, round trip 20%, backends 10%), a `--min-score` CI gate, and JSON output for tracking a corpus over time
+
 **CLI** (`src/cli.rs`) and **web server** (`src/web.rs`)
-- clap subcommands `convert`, `pipelines`, `query`, `reverse`, `serve`
+- clap subcommands `convert`, `pipelines`, `query`, `reverse`, `fidelity`, `serve`
 - axum routes `GET /`, `GET /healthz`, `POST /api/convert`; security headers, body/pattern limits, 503 when every sigma-cli slot is busy
 
 **Mapping Pipeline** (`mappings/`)
@@ -90,6 +95,9 @@ yar2sig convert rule.yar --format json
 # Sigma -> YARA, and the web UI/API
 yar2sig reverse rule.yml
 yar2sig serve --host 127.0.0.1 --port 8000
+
+# Measure conversion fidelity over the embedded corpus or a directory
+yar2sig fidelity [--corpus DIR] [--format text|json] [--min-score 75]
 ```
 
 ### Library API

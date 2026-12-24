@@ -8,6 +8,7 @@
 pub mod backends;
 pub mod cli;
 pub mod emitter;
+pub mod fidelity;
 pub mod ioc;
 pub mod parser;
 pub mod progress;

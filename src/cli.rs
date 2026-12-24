@@ -1,4 +1,4 @@
-//! Command-line interface: `convert`, `pipelines`, `query`, `reverse`, `serve`.
+//! Command-line interface: `convert`, `pipelines`, `query`, `reverse`, `fidelity`, `serve`.
 
 use std::ffi::OsString;
 use std::fs;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::progress::ProgressReporter;
 use crate::sig2yar::{self, ReverseOptions};
-use crate::{available_pipelines, backends, emitter, load_mapping, parser, py_str, web};
+use crate::{available_pipelines, backends, emitter, fidelity, load_mapping, parser, py_str, web};
 
 #[derive(Parser)]
 #[command(
@@ -33,6 +33,8 @@ enum Command {
     Query(QueryArgs),
     /// Convert Sigma YAML file/dir to YARA (best-effort)
     Reverse(ReverseArgs),
+    /// Measure conversion fidelity over a YARA corpus and report each backend's coverage
+    Fidelity(FidelityArgs),
     /// Serve the web UI and JSON API
     Serve(ServeArgs),
 }
@@ -99,9 +101,30 @@ struct ReverseArgs {
     no_comments: bool,
 }
 
+#[derive(Args)]
+struct FidelityArgs {
+    /// YARA file or directory to benchmark instead of the built-in corpus
+    #[arg(long)]
+    corpus: Option<PathBuf>,
+    #[arg(short, long, default_value = "sysmon")]
+    pipeline: String,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = FidelityFormat::Text)]
+    format: FidelityFormat,
+    /// Exit 1 when the fidelity score is below this (0-100)
+    #[arg(long, value_name = "SCORE")]
+    min_score: Option<u8>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ReverseFormat {
     Yar,
+    Json,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FidelityFormat {
+    Text,
     Json,
 }
 
@@ -125,6 +148,7 @@ where
         Command::Pipelines => pipelines(),
         Command::Query(args) => query(&args),
         Command::Reverse(args) => reverse(&args),
+        Command::Fidelity(args) => fidelity(&args),
         Command::Serve(args) => match web::serve(&args.host, args.port) {
             Ok(()) => 0,
             Err(e) => {
@@ -427,4 +451,38 @@ fn reverse(args: &ReverseArgs) -> i32 {
         println!("{}", pretty(&reverse_envelope(json_results)));
     }
     i32::from(had_error)
+}
+
+fn fidelity(args: &FidelityArgs) -> i32 {
+    let (corpus, label) = match &args.corpus {
+        Some(path) => match fidelity::load_corpus(path) {
+            Ok(corpus) => (corpus, path.display().to_string()),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        },
+        None => (fidelity::embedded_corpus(), "embedded".to_string()),
+    };
+    let report = match fidelity::run(&corpus, &args.pipeline, &label) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match args.format {
+        FidelityFormat::Json => println!("{}", pretty(&report.to_json())),
+        FidelityFormat::Text => print!("{}", report.to_text()),
+    }
+    if let Some(minimum) = args.min_score {
+        if report.score < minimum {
+            eprintln!(
+                "fidelity score {} is below --min-score {}",
+                report.score, minimum
+            );
+            return 1;
+        }
+    }
+    0
 }

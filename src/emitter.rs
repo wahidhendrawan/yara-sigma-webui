@@ -33,7 +33,148 @@ pub const DETECTION_RULES_ORDER: &[&str] = &[
     "level",
     "tags",
 ];
-const REVIEW_MODIFIERS: &[&str] = &["wide", "xor", "base64", "base64wide", "fullword"];
+
+/// Faithfulness of one YARA string declaration's mapping to a Sigma selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternFidelity {
+    /// A text pattern whose modifiers all have a Sigma equivalent.
+    Exact,
+    /// A regex, a hex pattern, or a text pattern with a modifier or
+    /// combination that is only approximated.
+    Approximate,
+    /// Not emitted at all (no pattern currently; kept for the report shape).
+    Unmapped,
+}
+
+/// How one YARA string declaration maps into a Sigma selection.
+#[derive(Debug, Clone, Default)]
+pub struct PatternMapping {
+    /// Modifiers for the Sigma field key: `wide` and `base64offset` before
+    /// `contains`; regex flags (`i`, `m`, `s`) after `re`.
+    pub sigma_modifiers: Vec<&'static str>,
+    /// Modifiers with no Sigma equivalent.
+    pub unmapped: Vec<String>,
+    /// Notes on a combination that is emitted only approximately.
+    pub approximate: Vec<String>,
+}
+
+impl PatternMapping {
+    /// How much of this pattern's matching behaviour survives the mapping.
+    pub fn fidelity(&self, kind: &str) -> PatternFidelity {
+        if kind != "text" || !self.approximate.is_empty() || !self.unmapped.is_empty() {
+            PatternFidelity::Approximate
+        } else {
+            PatternFidelity::Exact
+        }
+    }
+}
+
+/// Map a YARA string declaration's modifiers to Sigma modifiers.
+///
+/// `ascii` and `private` do not change what a pattern matches. `nocase`
+/// matches Sigma's default case-insensitive string matching, so it adds no
+/// modifier; the case-sensitivity gap of a plain YARA string (case-sensitive
+/// by default) is a property of the target backend, not a modifier. `wide`,
+/// `base64` and `base64wide` map to `wide` / `base64offset`; `xor`, `fullword`
+/// and a custom base64 alphabet have no Sigma equivalent. A regex carries
+/// `i`, `m` and `s` flags. A hex pattern has no byte-level equivalent.
+pub fn map_pattern(entry: &crate::parser::StringEntry) -> PatternMapping {
+    let has = |name: &str| entry.modifiers.iter().any(|m| m == name);
+    let mut mapping = PatternMapping::default();
+    match entry.kind.as_str() {
+        "regex" => {
+            for (modifier, flag) in [("nocase", "i"), ("multiline", "m"), ("dotall", "s")] {
+                if has(modifier) {
+                    mapping.sigma_modifiers.push(flag);
+                }
+            }
+            for modifier in &entry.modifiers {
+                if !["nocase", "multiline", "dotall", "ascii", "private"]
+                    .contains(&modifier.as_str())
+                {
+                    mapping.unmapped.push(modifier.clone());
+                }
+            }
+            return mapping;
+        }
+        "hex" => return mapping,
+        _ => {}
+    }
+    let mut unknown: Vec<String> = entry
+        .modifiers
+        .iter()
+        .filter(|m| {
+            ![
+                "ascii",
+                "private",
+                "nocase",
+                "wide",
+                "base64",
+                "base64wide",
+                "xor",
+                "fullword",
+                "base64-custom",
+            ]
+            .contains(&m.as_str())
+        })
+        .cloned()
+        .collect();
+    unknown.sort();
+    unknown.dedup();
+    mapping.unmapped.extend(unknown);
+    if has("xor") {
+        mapping.unmapped.push("xor".to_string());
+    }
+    if has("fullword") {
+        mapping.unmapped.push("fullword".to_string());
+    }
+    if has("base64-custom") {
+        mapping.unmapped.push("base64(custom alphabet)".to_string());
+    } else {
+        let base64 = has("base64");
+        let base64wide = has("base64wide");
+        match (base64, base64wide) {
+            (true, true) => {
+                mapping.sigma_modifiers.push("base64offset");
+                mapping.approximate.push(
+                    "base64 and base64wide together: only the standard base64 form is emitted"
+                        .to_string(),
+                );
+            }
+            (true, false) => {
+                if has("wide") {
+                    mapping.sigma_modifiers.push("wide");
+                }
+                mapping.sigma_modifiers.push("base64offset");
+            }
+            (false, true) => {
+                mapping.sigma_modifiers.push("wide");
+                mapping.sigma_modifiers.push("base64offset");
+            }
+            (false, false) if has("wide") => {
+                if has("ascii") {
+                    mapping.approximate.push(
+                        "ascii and wide together: only the ASCII form is emitted".to_string(),
+                    );
+                } else if !entry.value.is_ascii() {
+                    mapping.approximate.push(
+                        "wide on a non-ASCII string: the UTF-16LE form is not emitted".to_string(),
+                    );
+                } else {
+                    mapping.sigma_modifiers.push("wide");
+                }
+            }
+            _ => {}
+        }
+    }
+    // Transformations run before the comparison modifier: wide, then base64offset.
+    mapping.sigma_modifiers.sort_by_key(|m| match *m {
+        "wide" => 0,
+        "base64offset" => 1,
+        _ => 2,
+    });
+    mapping
+}
 
 fn default_fields(mapping: &Value, ioc_type: &str) -> Vec<String> {
     let logsource = |key: &str| {
@@ -89,12 +230,25 @@ fn mitre_tags(meta: &Map<String, Value>) -> Vec<String> {
     tags
 }
 
-fn selection_key(field: &str, op: &str, ptype: &str) -> String {
-    match (ptype, op) {
-        ("regex", _) => format!("{field}|re"),
-        (_, "contains" | "startswith" | "endswith") => format!("{field}|{op}"),
-        _ => field.to_string(),
+fn selection_key(field: &str, op: &str, ptype: &str, mapping: &PatternMapping) -> String {
+    if ptype == "regex" {
+        let mut key = format!("{field}|re");
+        for modifier in &mapping.sigma_modifiers {
+            key.push('|');
+            key.push_str(modifier);
+        }
+        return key;
     }
+    let mut key = field.to_string();
+    for modifier in &mapping.sigma_modifiers {
+        key.push('|');
+        key.push_str(modifier);
+    }
+    if matches!(op, "contains" | "startswith" | "endswith") {
+        key.push('|');
+        key.push_str(op);
+    }
+    key
 }
 
 fn add_warning(warnings: &mut Vec<String>, report: &mut Vec<String>, message: String) {
@@ -115,12 +269,68 @@ fn py_list(items: &[String]) -> String {
     )
 }
 
+/// Rewrite a YARA condition over `$string` references and `and` / `or` /
+/// `not` into Sigma's own condition language. `selectors` pairs each string
+/// id (`$a`) with the Sigma selection expression that represents it. `None`
+/// when the condition uses anything else (a wildcard selector, a count, a
+/// filesystem value such as `filesize`, parentheses): the caller then falls
+/// back to joining the patterns by the rule's `any` / `all` sense.
+fn rewrite_condition(raw: &str, selectors: &[(String, String)]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || selectors.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "any of them" | "1 of them" => {
+            return Some(
+                selectors
+                    .iter()
+                    .map(|(_, expression)| expression.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+            );
+        }
+        "all of them" => {
+            return Some(
+                selectors
+                    .iter()
+                    .map(|(_, expression)| expression.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+            );
+        }
+        _ => {}
+    }
+    let mut terms = Vec::new();
+    for token in trimmed.split_whitespace() {
+        let keyword = token.to_ascii_lowercase();
+        if matches!(keyword.as_str(), "and" | "or" | "not") {
+            terms.push(keyword);
+        } else {
+            let (_, selector) = selectors.iter().find(|(id, _)| id == token)?;
+            terms.push(selector.clone());
+        }
+    }
+    Some(terms.join(" "))
+}
+
+/// Whether `parsed.condition_raw` is one the emitter can express exactly.
+pub fn condition_exact(parsed: &crate::parser::ParsedRule) -> bool {
+    let selectors: Vec<(String, String)> = parsed
+        .strings
+        .iter()
+        .map(|s| (s.id.clone(), s.id.clone()))
+        .collect();
+    rewrite_condition(&parsed.condition_raw, &selectors).is_some()
+}
+
 /// Return `(sigma_rule, report)`.
 pub fn emit_sigma(parsed: &ParsedRule, mapping: &Value) -> (Value, Vec<String>) {
     let mut report: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut detection = Map::new();
-    let mut condition_groups: Vec<String> = Vec::new();
+    let mut selectors: Vec<(String, String)> = Vec::new();
 
     for (idx, entry) in parsed.strings.iter().enumerate() {
         let pattern = &entry.value;
@@ -143,20 +353,20 @@ pub fn emit_sigma(parsed: &ParsedRule, mapping: &Value) -> (Value, Vec<String>) 
             _ => classify_pattern(pattern),
         };
 
-        let mut review_mods: Vec<&str> = entry
-            .modifiers
-            .iter()
-            .map(String::as_str)
-            .filter(|m| REVIEW_MODIFIERS.contains(m))
-            .collect();
-        review_mods.sort_unstable();
-        review_mods.dedup();
-        if !review_mods.is_empty() {
+        let pattern_mapping = map_pattern(entry);
+        if !pattern_mapping.unmapped.is_empty() {
             let msg = format!(
-                "Modifiers {} on pattern '{pattern}' require analyst validation.",
-                review_mods.join(", ")
+                "Modifiers {} on pattern '{pattern}' cannot be mapped to Sigma; review the selection.",
+                pattern_mapping.unmapped.join(", ")
             );
             add_warning(&mut warnings, &mut report, msg);
+        }
+        for note in &pattern_mapping.approximate {
+            add_warning(
+                &mut warnings,
+                &mut report,
+                format!("Pattern '{pattern}': {note}."),
+            );
         }
 
         let (fields, op) = select_fields(mapping, ioc_type);
@@ -169,43 +379,57 @@ pub fn emit_sigma(parsed: &ParsedRule, mapping: &Value) -> (Value, Vec<String>) 
             };
             detection.insert(
                 sel_name.clone(),
-                json!({ selection_key(field, &op, &entry.kind): pattern }),
+                json!({ selection_key(field, &op, &entry.kind, &pattern_mapping): pattern }),
             );
             group_names.push(sel_name);
         }
         // `1 of selN_*` instead of `(selN_1 or selN_2)`: pySigma 0.11 crashes on parenthesised groups.
-        match group_names.len() {
-            0 => {}
-            1 => condition_groups.push(group_names.remove(0)),
-            _ => condition_groups.push(format!("1 of sel{}_*", idx + 1)),
-        }
+        let selector = match group_names.len() {
+            0 => String::new(),
+            1 => group_names.remove(0),
+            _ => format!("1 of sel{}_*", idx + 1),
+        };
+        selectors.push((entry.id.clone(), selector));
         report.push(format!(
             "Pattern '{pattern}' -> {ioc_type} -> fields {} (op: {op}).",
             py_list(&fields)
         ));
     }
 
-    if condition_groups.is_empty() {
+    let mut condition_approximate = false;
+    if selectors.is_empty() {
         add_warning(
             &mut warnings,
             &mut report,
             "No usable patterns extracted; review the source rule.".into(),
         );
         detection.insert("condition".into(), "selection".into());
+    } else if let Some(condition) = rewrite_condition(&parsed.condition_raw, &selectors) {
+        detection.insert("condition".into(), condition.into());
     } else {
+        condition_approximate = true;
         let joiner = if parsed.cond_type == "all" {
             " and "
         } else {
             " or "
         };
-        detection.insert("condition".into(), condition_groups.join(joiner).into());
-    }
-
-    if COMPLEX_CONDITION_RE.is_match(&parsed.condition_raw) {
-        let msg = format!(
-            "Complex YARA condition preserved only approximately: {}",
-            parsed.condition_raw
-        );
+        let joined = selectors
+            .iter()
+            .map(|(_, expression)| expression.as_str())
+            .collect::<Vec<_>>()
+            .join(joiner);
+        detection.insert("condition".into(), joined.into());
+        let msg = if COMPLEX_CONDITION_RE.is_match(&parsed.condition_raw) {
+            format!(
+                "Complex YARA condition preserved only approximately: {}",
+                parsed.condition_raw
+            )
+        } else {
+            format!(
+                "YARA condition preserved only approximately: {}",
+                parsed.condition_raw
+            )
+        };
         add_warning(&mut warnings, &mut report, msg);
     }
 
@@ -223,6 +447,8 @@ pub fn emit_sigma(parsed: &ParsedRule, mapping: &Value) -> (Value, Vec<String>) 
     score -= (warnings.len() as i64 * 5).min(25);
     if COMPLEX_CONDITION_RE.is_match(&parsed.condition_raw) {
         score -= 20;
+    } else if condition_approximate {
+        score -= 10;
     }
     let score = score.clamp(0, 100);
     let label = if score >= 80 {
@@ -413,12 +639,104 @@ rule TestRule : malware {
         assert!(report.iter().any(|l| l.contains("Hex pattern #1")));
         assert!(report
             .iter()
-            .any(|l| l.contains("Modifiers wide, xor on pattern 'abc'")));
+            .any(|l| l.contains("Modifiers xor on pattern 'abc'")));
         assert_eq!(rule["detection"]["condition"], "sel1 and sel2");
         assert_eq!(
             rule["logsource"],
             load_mapping("winsec").unwrap()["logsource"]
         );
+    }
+
+    #[test]
+    fn modifiers_map_to_sigma_and_unmapped_ones_warn() {
+        let (rule, report) = convert(
+            "rule M {\n strings:\n  $w = \"powershell\" wide\n  $n = \"hidden window\" nocase\n  $b = \"dGVzdA==\" base64\n  $f = \"eval(\" fullword\n condition:\n  all of them\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["sel1"],
+            json!({"CommandLine|wide|contains": "powershell"})
+        );
+        assert_eq!(
+            rule["detection"]["sel2"],
+            json!({"CommandLine|contains": "hidden window"})
+        );
+        assert_eq!(
+            rule["detection"]["sel3"],
+            json!({"CommandLine|base64offset|contains": "dGVzdA=="})
+        );
+        assert_eq!(
+            rule["detection"]["sel4"],
+            json!({"CommandLine|contains": "eval("})
+        );
+        assert!(report
+            .iter()
+            .any(|l| l.contains("Modifiers fullword on pattern 'eval('")));
+        // `all of them` is rewritten to the exact Sigma condition.
+        assert_eq!(
+            rule["detection"]["condition"],
+            "sel1 and sel2 and sel3 and sel4"
+        );
+        assert!(!report
+            .iter()
+            .any(|l| l.contains("condition preserved only approximately")));
+
+        // A custom base64 alphabet has no Sigma equivalent.
+        let (rule, report) = convert(
+            "rule Custom {\n strings:\n  $a = \"abc\" base64(\"ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210+/\") nocase\n condition:\n  $a\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["sel1"],
+            json!({"CommandLine|contains": "abc"})
+        );
+        assert!(report
+            .iter()
+            .any(|l| l.contains("base64(custom alphabet) on pattern 'abc'")));
+    }
+
+    #[test]
+    fn regex_flags_and_flat_boolean_conditions_are_preserved() {
+        let (rule, report) = convert(
+            "rule B {\n strings:\n  $a = \"rundll32\"\n  $b = /powershell\\s+-enc/i\n  $c = /foo\\.bar/s\n condition:\n  $a and not $b and $c\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["sel2"],
+            json!({"CommandLine|re|i": "powershell\\s+-enc"})
+        );
+        assert_eq!(
+            rule["detection"]["sel3"],
+            json!({"CommandLine|re|s": "foo\\.bar"})
+        );
+        assert_eq!(rule["detection"]["condition"], "sel1 and not sel2 and sel3");
+        assert!(!report
+            .iter()
+            .any(|l| l.contains("condition preserved only approximately")));
+
+        // Multi-field selections keep their `1 of selN_*` group inside a
+        // rewritten condition.
+        let (rule, _) = convert(
+            "rule T {\n strings:\n  $a = \"http://evil.example/x\"\n  $b = \"hidden window\"\n condition:\n  $a and $b\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(rule["detection"]["condition"], "1 of sel1_* and sel2");
+
+        // Parentheses are outside the exact subset: the emitted condition is
+        // approximate and the warning says so.
+        let (rule, report) = convert(
+            "rule P {\n strings:\n  $a = \"alpha\"\n  $b = \"beta\"\n  $c = \"gamma\"\n condition:\n  $a and ($b or $c)\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert!(report
+            .iter()
+            .any(|l| l.contains("YARA condition preserved only approximately")));
+        assert_eq!(rule["x_yar2sig"]["review_required"], true);
     }
 
     #[test]

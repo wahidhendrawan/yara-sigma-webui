@@ -330,6 +330,57 @@ fn pipelines_and_version() {
 }
 
 #[test]
+fn fidelity_report_gate_and_custom_corpus() {
+    let (code, out, _) = run(&["fidelity"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("YARA -> Sigma fidelity: 14 rules"));
+    assert!(out.contains("fidelity score:"));
+    assert!(out.contains("backends (fallback queries; sigma-cli not run)"));
+    assert!(out.contains("conditions not expressed exactly:"));
+    assert!(out.contains("modifiers not mapped:"));
+
+    let (code, out, _) = run(&["fidelity", "--format", "json"]);
+    assert_eq!(code, 0);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["schema_version"], "1.0");
+    assert_eq!(report["corpus"]["source"], "embedded");
+    assert_eq!(report["corpus"]["rules"], 14);
+    assert_eq!(report["rules"].as_array().unwrap().len(), 14);
+    assert_eq!(report["backends"].as_array().unwrap().len(), 7);
+    let score = report["score"].as_u64().unwrap();
+
+    // The gate fails when the score is below the minimum, and passes at it.
+    let (code, _, err) = run(&["fidelity", "--min-score", &(score + 1).to_string()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("below --min-score"), "{err}");
+    let (code, _, _) = run(&["fidelity", "--min-score", &score.to_string()]);
+    assert_eq!(code, 0);
+
+    // A user-supplied corpus, such as a checkout of a public ruleset.
+    let dir = tmp("fidelity-corpus");
+    fs::write(
+        dir.join("custom.yar"),
+        "rule Custom {\n meta:\n  description = \"x\"\n strings:\n  $a = \"alpha\"\n  $b = \"beta\" wide\n condition:\n  $a and $b\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = run(&["fidelity", "--corpus", s(&dir), "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["corpus"]["source"], s(&dir));
+    assert_eq!(report["corpus"]["rules"], 1);
+    assert_eq!(report["rules"][0]["source"], "custom.yar");
+    assert_eq!(report["conditions"]["exact"], 1);
+    assert_eq!(report["modifiers"]["mapped"]["wide"], 1);
+
+    let (code, _, err) = run(&["fidelity", "--corpus", s(&dir.join("missing"))]);
+    assert_eq!(code, 1);
+    assert!(err.contains("No YARA files found"), "{err}");
+    let (code, _, err) = run(&["fidelity", "-p", "nope"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("Pipeline not found"), "{err}");
+}
+
+#[test]
 fn query_fallback_and_native() {
     let dir = tmp("query");
     let (code, out, _) = run_env(
