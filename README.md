@@ -52,10 +52,21 @@ docker compose up -d --build   # → http://127.0.0.1:8000
 - **Conversion confidence** — generated rules include a `x_yar2sig` quality
   block with confidence score, warnings, and review-required status.
 - **Conversion fidelity benchmark** — `yar2sig fidelity` runs an embedded
-  14-rule corpus (or a public corpus with `--corpus DIR`) through
+  14-rule corpus (or any public corpus with `--corpus DIR`, multi-rule files
+  split rule by rule and unparseable rules listed as skipped) through
   YARA → Sigma → YARA and every backend's fallback query, reporting exact,
   approximated and unmapped patterns, modifiers and condition constructs, with
-  a `--min-score` gate CI runs on every push. See [`docs/fidelity.md`](docs/fidelity.md).
+  a `--min-score` gate CI runs on every push. `scripts/fetch-public-corpus.sh`
+  pins YARA-Rules/rules for a second CI job; both reports are published as
+  workflow artifacts. See [`docs/fidelity.md`](docs/fidelity.md).
+- **Faithful condition rewriting** — parentheses, `1 of ($a*)` / `all of ($a*)`
+  selectors and `N of them` / `N of (...)` counts (YARA's "at least N",
+  expanded to the OR of every combination) become exact Sigma conditions;
+  `filesize`, `at`, `in`, occurrence counts, loops and `matches` stay
+  approximated with a warning.
+- **Literal Sigma text** — `*`, `?` and `\` in YARA text patterns are escaped
+  for Sigma and decoded by the reverse converter, so they match literally and
+  survive the YARA → Sigma → YARA round trip.
 - **Safer fallback queries** — backend fallback queries escape quotes,
   backslashes, Lucene special characters, and SQL-like wildcard characters.
 - **YARA Sigma Studio** — focused YARA-to-Sigma workbench with `.yar` import,
@@ -191,7 +202,8 @@ yar2sig reverse sigma-rule.yml --no-comments
 # Conversion fidelity benchmark (embedded corpus, or --corpus DIR)
 yar2sig fidelity
 yar2sig fidelity --format json
-yar2sig fidelity --corpus ../YARA-Rules/rules --min-score 60
+scripts/fetch-public-corpus.sh --dest .corpus/yara-rules
+yar2sig fidelity --corpus .corpus/yara-rules --min-score 40
 ```
 
 `yar2sig` is `./target/release/yar2sig` after `cargo build --release`, or on PATH
@@ -231,20 +243,27 @@ the fallback query of each backend, instead of leaving the gaps undocumented:
   (`wide`, `base64`, `nocase`, regex flags `i`/`m`/`s`) and which do not
   (`xor`, `fullword`, custom base64 alphabets, `ascii wide` together).
 - **Condition coverage** — exact forms (`any of them`, `all of them`,
-  `$a and not $b`, ...) and the constructs that are only approximated
-  (parentheses, `1 of ($a*)`, `N of them`, `filesize`, `at`, `in`, counts,
-  integer reads, loops).
+  `$a and not $b`, `$a and ($b or $c)`, `1 of ($a*)`, `N of them`, ...) and
+  the constructs that are only approximated (`filesize`, `at`, `in`, occurrence
+  counts, integer reads, loops, `matches`, count expansions over 64 terms).
 - **Per-backend coverage** — every rule gets a fallback query for all seven
   backends, offline and deterministically; whether `sigma-cli` is on PATH and
   which backends have a native target are reported separately.
+- **Public corpus** — `scripts/fetch-public-corpus.sh` downloads a pinned
+  YARA-Rules/rules checkout at test time (not redistributed); `--corpus` reads
+  it rule by rule, reports rules beyond the parser limits as `skipped`, and CI
+  publishes both the embedded and public reports as artifacts.
 - **CI gate** — `--min-score N` exits 1 below the threshold; CI runs the
   benchmark on every push and pull request.
 
-Current result on the embedded corpus (`sysmon` pipeline): **79/100**, with 34
-of 42 patterns exact, 8 conditions exact of 14, and 13 of 14 round trips
-keeping every text pattern. The full per-construct breakdown, the mapped and
-unmapped modifier table, and the semantic limits are in
-[`docs/fidelity.md`](docs/fidelity.md).
+Current result on the embedded corpus (`sysmon` pipeline): **86/100**, with 34
+of 42 patterns exact, 11 conditions exact of 14, and 14 of 14 round trips
+keeping every text pattern. On the pinned public YARA-Rules/rules corpus the
+score is **45/100** (12,920 measured rules, 3 skipped): that corpus is mostly
+file-scanning hex and `at`/`fullword` rules with no Sigma equivalent, so the
+public `--min-score 40` gate only catches regressions. The full per-construct
+breakdown, the mapped and unmapped modifier table, and the semantic limits are
+in [`docs/fidelity.md`](docs/fidelity.md).
 
 ---
 
@@ -355,9 +374,11 @@ cargo test                                   # unit, CLI and HTTP API tests
 cargo clippy --all-targets -- -D warnings    # lint
 ```
 
-GitHub Actions CI runs `cargo fmt --check`, clippy, the tests, the fidelity
-benchmark (`yar2sig fidelity --min-score 75`), a CLI smoke test, and a Docker
-image build + healthcheck.
+GitHub Actions CI runs `cargo fmt --check`, clippy, the tests, the embedded
+fidelity benchmark (`yar2sig fidelity --min-score 75`), a public-corpus
+benchmark (`scripts/fetch-public-corpus.sh` then `--min-score 40`) that
+publishes `fidelity-embedded-report` and `fidelity-public-report` artifacts, a
+CLI smoke test, and a Docker image build + healthcheck.
 
 ---
 

@@ -14,8 +14,15 @@ static MITRE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bT\d{4}(?:\.\d
 static ATTACK_TECHNIQUE_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^attack\.t\d{4}(?:\.\d{3})?$").unwrap());
 static COMPLEX_CONDITION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b\d+\s+of\b|\$[A-Za-z0-9_]*\*|for\s+any|for\s+all").unwrap()
+    Regex::new(
+        r"(?i)\b\d+\s+of\b|\$[A-Za-z0-9_]*\*|for\s+any|for\s+all|#\s*[A-Za-z_]|@\s*[A-Za-z_]|!\s*[A-Za-z_]|\bfilesize\b|\bat\b|\bin\b|\b(?:uint|int)(?:8|16|32)(?:be|le)?\s*\(|\bentrypoint\b|\bmatches\b",
+    )
+    .unwrap()
 });
+/// A count quantifier (`2 of them`, `2 of ($a*)`) means "at least N" in YARA
+/// and is expanded into the OR of every N-combination. Cap the expansion so a
+/// large selector set stays a small, readable condition.
+const MAX_COUNT_EXPANSION_TERMS: usize = 64;
 /// Key order of templates/sigma.yml in github.com/wahidhendrawan/Detection-Rules.
 pub const DETECTION_RULES_ORDER: &[&str] = &[
     "title",
@@ -269,50 +276,424 @@ fn py_list(items: &[String]) -> String {
     )
 }
 
-/// Rewrite a YARA condition over `$string` references and `and` / `or` /
-/// `not` into Sigma's own condition language. `selectors` pairs each string
-/// id (`$a`) with the Sigma selection expression that represents it. `None`
-/// when the condition uses anything else (a wildcard selector, a count, a
-/// filesystem value such as `filesize`, parentheses): the caller then falls
-/// back to joining the patterns by the rule's `any` / `all` sense.
+/// Escape literal text for a Sigma string value. Sigma treats `*` and `?` as
+/// wildcards and `\` as the escape character, so a YARA text pattern switching
+/// to Sigma must escape all three to keep matching the same bytes.
+fn sigma_escape_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '\\' | '*' | '?') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConditionToken {
+    And,
+    Or,
+    Not,
+    LParen,
+    RParen,
+    Comma,
+    StringId(String),
+    Number(usize),
+    /// Lower-cased keyword or identifier other than `and` / `or` / `not`.
+    Word(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConditionExpr {
+    Atom(String),
+    Not(Box<ConditionExpr>),
+    And(Vec<ConditionExpr>),
+    Or(Vec<ConditionExpr>),
+}
+
+impl ConditionExpr {
+    fn render(&self) -> String {
+        match self {
+            Self::Atom(atom) => atom.clone(),
+            Self::Not(inner) => match inner.as_ref() {
+                Self::And(_) | Self::Or(_) | Self::Not(_) => format!("not ({})", inner.render()),
+                Self::Atom(_) => format!("not {}", inner.render()),
+            },
+            Self::And(items) => items
+                .iter()
+                .map(|item| match item {
+                    Self::Or(_) => format!("({})", item.render()),
+                    _ => item.render(),
+                })
+                .collect::<Vec<_>>()
+                .join(" and "),
+            Self::Or(items) => items
+                .iter()
+                .map(|item| match item {
+                    Self::And(_) => format!("({})", item.render()),
+                    _ => item.render(),
+                })
+                .collect::<Vec<_>>()
+                .join(" or "),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConditionQuantifier {
+    All,
+    AtLeast(usize),
+}
+
+fn tokenize_condition(raw: &str) -> Option<Vec<ConditionToken>> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' => {
+                tokens.push(ConditionToken::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(ConditionToken::RParen);
+                i += 1;
+            }
+            ',' => {
+                tokens.push(ConditionToken::Comma);
+                i += 1;
+            }
+            '$' => {
+                let start = i;
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let has_name = i > start + 1;
+                let mut has_star = false;
+                if i < chars.len() && chars[i] == '*' {
+                    has_star = true;
+                    i += 1;
+                }
+                if !has_name && !has_star {
+                    return None;
+                }
+                tokens.push(ConditionToken::StringId(chars[start..i].iter().collect()));
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if word.chars().all(|c| c.is_ascii_digit()) {
+                    tokens.push(ConditionToken::Number(word.parse::<usize>().ok()?));
+                } else {
+                    let lower = word.to_ascii_lowercase();
+                    tokens.push(match lower.as_str() {
+                        "and" => ConditionToken::And,
+                        "or" => ConditionToken::Or,
+                        "not" => ConditionToken::Not,
+                        _ => ConditionToken::Word(lower),
+                    });
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(tokens)
+}
+
+/// Whether a YARA string-set pattern (`$a`, `$a*`, `$*`) matches a selector id.
+fn pattern_matches(pattern: &str, id: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => !prefix.contains('*') && id.starts_with(prefix),
+        None => id == pattern,
+    }
+}
+
+fn combinations_count(n: usize, k: usize) -> Option<usize> {
+    let k = k.min(n - k);
+    let mut result: u128 = 1;
+    for i in 1..=k {
+        result = result.checked_mul((n - k + i) as u128)?;
+        result /= i as u128;
+        if result > MAX_COUNT_EXPANSION_TERMS as u128 {
+            return None;
+        }
+    }
+    Some(result as usize)
+}
+
+fn combinations(
+    n: usize,
+    k: usize,
+    start: usize,
+    current: &mut Vec<usize>,
+    out: &mut Vec<Vec<usize>>,
+) {
+    if current.len() == k {
+        out.push(current.clone());
+        return;
+    }
+    let remaining = k - current.len();
+    for index in start..=n - remaining {
+        current.push(index);
+        combinations(n, k, index + 1, current, out);
+        current.pop();
+    }
+}
+
+struct ConditionParser<'a> {
+    tokens: Vec<ConditionToken>,
+    pos: usize,
+    selectors: &'a [(String, String)],
+}
+
+impl<'a> ConditionParser<'a> {
+    fn peek(&self) -> Option<&ConditionToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn expect_word(&mut self, expected: &str) -> Option<()> {
+        match self.peek() {
+            Some(ConditionToken::Word(word)) if word == expected => {
+                self.pos += 1;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn exact_selector(&self, id: &str) -> Option<&'a str> {
+        if id.contains('*') {
+            return None;
+        }
+        self.selectors
+            .iter()
+            .find(|(selector_id, _)| selector_id == id)
+            .map(|(_, expression)| expression.as_str())
+    }
+
+    fn parse_quantifier(&mut self) -> Option<ConditionQuantifier> {
+        match self.peek()?.clone() {
+            ConditionToken::Word(word) if word == "any" => {
+                self.pos += 1;
+                Some(ConditionQuantifier::AtLeast(1))
+            }
+            ConditionToken::Word(word) if word == "all" => {
+                self.pos += 1;
+                Some(ConditionQuantifier::All)
+            }
+            ConditionToken::Number(number) => {
+                self.pos += 1;
+                Some(ConditionQuantifier::AtLeast(number))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_of_selectors(&mut self) -> Option<Vec<usize>> {
+        let patterns: Vec<String> = if self.expect_word("them").is_some() {
+            vec!["$*".to_string()]
+        } else if matches!(self.peek(), Some(ConditionToken::LParen)) {
+            self.pos += 1;
+            let mut patterns = Vec::new();
+            loop {
+                match self.tokens.get(self.pos).cloned()? {
+                    ConditionToken::StringId(id) => {
+                        self.pos += 1;
+                        patterns.push(id);
+                    }
+                    _ => return None,
+                }
+                match self.tokens.get(self.pos).cloned()? {
+                    ConditionToken::Comma => self.pos += 1,
+                    ConditionToken::RParen => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            patterns
+        } else {
+            match self.tokens.get(self.pos).cloned()? {
+                ConditionToken::StringId(id) => {
+                    self.pos += 1;
+                    vec![id]
+                }
+                _ => return None,
+            }
+        };
+        Some(
+            self.selectors
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, _))| patterns.iter().any(|pattern| pattern_matches(pattern, id)))
+                .map(|(index, _)| index)
+                .collect(),
+        )
+    }
+
+    fn quantifier_expr(
+        &self,
+        quantifier: ConditionQuantifier,
+        indices: Vec<usize>,
+    ) -> Option<ConditionExpr> {
+        let count = indices.len();
+        if count == 0 {
+            return None;
+        }
+        let needed = match quantifier {
+            ConditionQuantifier::All => count,
+            ConditionQuantifier::AtLeast(needed) => needed,
+        };
+        if needed == 0 || needed > count {
+            return None;
+        }
+        let terms: Vec<ConditionExpr> = indices
+            .iter()
+            .map(|index| ConditionExpr::Atom(self.selectors[*index].1.clone()))
+            .collect();
+        if needed == 1 {
+            return Some(if terms.len() == 1 {
+                terms.into_iter().next().unwrap()
+            } else {
+                ConditionExpr::Or(terms)
+            });
+        }
+        if needed == count {
+            return Some(if terms.len() == 1 {
+                terms.into_iter().next().unwrap()
+            } else {
+                ConditionExpr::And(terms)
+            });
+        }
+        combinations_count(count, needed)?;
+        let mut combinations_out = Vec::new();
+        combinations(count, needed, 0, &mut Vec::new(), &mut combinations_out);
+        Some(ConditionExpr::Or(
+            combinations_out
+                .into_iter()
+                .map(|group| {
+                    ConditionExpr::And(
+                        group
+                            .into_iter()
+                            .map(|position| {
+                                ConditionExpr::Atom(self.selectors[indices[position]].1.clone())
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    fn parse_primary(&mut self) -> Option<ConditionExpr> {
+        match self.peek()?.clone() {
+            ConditionToken::LParen => {
+                self.pos += 1;
+                let expression = self.parse_or()?;
+                if !matches!(self.peek(), Some(ConditionToken::RParen)) {
+                    return None;
+                }
+                self.pos += 1;
+                Some(expression)
+            }
+            ConditionToken::StringId(id) => {
+                self.pos += 1;
+                let expression = self.exact_selector(&id)?;
+                Some(ConditionExpr::Atom(expression.to_string()))
+            }
+            ConditionToken::Word(word) if matches!(word.as_str(), "any" | "all") => {
+                let quantifier = self.parse_quantifier()?;
+                self.expect_word("of")?;
+                let indices = self.parse_of_selectors()?;
+                self.quantifier_expr(quantifier, indices)
+            }
+            ConditionToken::Number(_) => {
+                let quantifier = self.parse_quantifier()?;
+                self.expect_word("of")?;
+                let indices = self.parse_of_selectors()?;
+                self.quantifier_expr(quantifier, indices)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_not(&mut self) -> Option<ConditionExpr> {
+        if matches!(self.peek(), Some(ConditionToken::Not)) {
+            self.pos += 1;
+            let inner = self.parse_not()?;
+            Some(ConditionExpr::Not(Box::new(inner)))
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_and(&mut self) -> Option<ConditionExpr> {
+        let mut items = vec![self.parse_not()?];
+        while matches!(self.peek(), Some(ConditionToken::And)) {
+            self.pos += 1;
+            items.push(self.parse_not()?);
+        }
+        Some(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            ConditionExpr::And(items)
+        })
+    }
+
+    fn parse_or(&mut self) -> Option<ConditionExpr> {
+        let mut items = vec![self.parse_and()?];
+        while matches!(self.peek(), Some(ConditionToken::Or)) {
+            self.pos += 1;
+            items.push(self.parse_and()?);
+        }
+        Some(if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            ConditionExpr::Or(items)
+        })
+    }
+
+    fn parse(mut self) -> Option<String> {
+        let expression = self.parse_or()?;
+        if self.pos != self.tokens.len() {
+            return None;
+        }
+        Some(expression.render())
+    }
+}
+
+/// Rewrite a YARA condition over `$string` references into Sigma's condition
+/// language. Supported: `and`, `or`, `not`, parentheses, `any` / `all` / `N`
+/// `of them`, and `of` selector sets with `*` wildcards (`1 of ($a*)`,
+/// `2 of ($a, $b)`). `N of ...` means "at least N" and becomes the OR of every
+/// N-combination when that stays within [`MAX_COUNT_EXPANSION_TERMS`].
+/// `selectors` pairs each string id (`$a`) with the Sigma selection expression
+/// that represents it. `None` when the condition uses anything else (`#count`,
+/// `at`, `in`, `filesize`, integer reads, loops, `matches`): the caller then
+/// falls back to joining the patterns by the rule's `any` / `all` sense.
 fn rewrite_condition(raw: &str, selectors: &[(String, String)]) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || selectors.is_empty() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "any of them" | "1 of them" => {
-            return Some(
-                selectors
-                    .iter()
-                    .map(|(_, expression)| expression.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" or "),
-            );
-        }
-        "all of them" => {
-            return Some(
-                selectors
-                    .iter()
-                    .map(|(_, expression)| expression.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" and "),
-            );
-        }
-        _ => {}
+    let tokens = tokenize_condition(trimmed)?;
+    ConditionParser {
+        tokens,
+        pos: 0,
+        selectors,
     }
-    let mut terms = Vec::new();
-    for token in trimmed.split_whitespace() {
-        let keyword = token.to_ascii_lowercase();
-        if matches!(keyword.as_str(), "and" | "or" | "not") {
-            terms.push(keyword);
-        } else {
-            let (_, selector) = selectors.iter().find(|(id, _)| id == token)?;
-            terms.push(selector.clone());
-        }
-    }
-    Some(terms.join(" "))
+    .parse()
 }
 
 /// Whether `parsed.condition_raw` is one the emitter can express exactly.
@@ -370,6 +751,13 @@ pub fn emit_sigma(parsed: &ParsedRule, mapping: &Value) -> (Value, Vec<String>) 
         }
 
         let (fields, op) = select_fields(mapping, ioc_type);
+        // Regex values are already a regex dialect; only literal text needs
+        // Sigma wildcard/escape handling.
+        let sigma_value = if entry.kind == "text" {
+            sigma_escape_text(pattern)
+        } else {
+            pattern.clone()
+        };
         let mut group_names: Vec<String> = Vec::new();
         for (field_idx, field) in fields.iter().enumerate() {
             let sel_name = if fields.len() > 1 {
@@ -379,7 +767,7 @@ pub fn emit_sigma(parsed: &ParsedRule, mapping: &Value) -> (Value, Vec<String>) 
             };
             detection.insert(
                 sel_name.clone(),
-                json!({ selection_key(field, &op, &entry.kind, &pattern_mapping): pattern }),
+                json!({ selection_key(field, &op, &entry.kind, &pattern_mapping): sigma_value }),
             );
             group_names.push(sel_name);
         }
@@ -445,10 +833,12 @@ pub fn emit_sigma(parsed: &ParsedRule, mapping: &Value) -> (Value, Vec<String>) 
         .count() as i64;
     score -= (complex_patterns * 15).min(40);
     score -= (warnings.len() as i64 * 5).min(25);
-    if COMPLEX_CONDITION_RE.is_match(&parsed.condition_raw) {
-        score -= 20;
-    } else if condition_approximate {
-        score -= 10;
+    if condition_approximate {
+        if COMPLEX_CONDITION_RE.is_match(&parsed.condition_raw) {
+            score -= 20;
+        } else {
+            score -= 10;
+        }
     }
     let score = score.clamp(0, 100);
     let label = if score >= 80 {
@@ -611,18 +1001,34 @@ rule TestRule : malware {
     }
 
     #[test]
-    fn complex_condition_lowers_confidence() {
+    fn wildcard_selector_and_regex_condition_is_exact() {
         let (rule, report) = convert(
-            "rule Complex {\n strings:\n  $a1 = \"rundll32.exe\"\n  $a2 = \"regsvr32.exe\"\n  $b = /powershell\\s+-enc/\n condition:\n  1 of ($a*) and $b\n}",
+            "rule Complex {\n strings:\n  $a1 = \"alpha\"\n  $a2 = \"beta\"\n  $b = /powershell\\s+-enc/\n condition:\n  1 of ($a*) and $b\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(rule["detection"]["condition"], "(sel1 or sel2) and sel3");
+        assert_eq!(
+            rule["detection"]["sel3"],
+            json!({"CommandLine|re": "powershell\\s+-enc"})
+        );
+        // The regex warning still requires review, but the condition is exact.
+        assert_eq!(rule["x_yar2sig"]["review_required"], true);
+        assert!(!report
+            .iter()
+            .any(|l| l.contains("condition preserved only approximately")));
+    }
+
+    #[test]
+    fn unsupported_condition_lowers_confidence() {
+        let (rule, report) = convert(
+            "rule Count {\n strings:\n  $a = \"alpha\"\n  $b = \"beta\"\n condition:\n  #a > 1 and $b\n}",
             "sysmon",
         )
         .unwrap();
         assert_eq!(rule["x_yar2sig"]["review_required"], true);
         assert!(report.iter().any(|l| l.contains("Complex YARA condition")));
-        assert_eq!(
-            rule["detection"]["sel3"],
-            json!({"CommandLine|re": "powershell\\s+-enc"})
-        );
+        assert_eq!(rule["detection"]["condition"], "sel1 or sel2");
     }
 
     #[test]
@@ -726,17 +1132,128 @@ rule TestRule : malware {
         .unwrap();
         assert_eq!(rule["detection"]["condition"], "1 of sel1_* and sel2");
 
-        // Parentheses are outside the exact subset: the emitted condition is
-        // approximate and the warning says so.
+        // Parentheses are rewritten exactly.
         let (rule, report) = convert(
             "rule P {\n strings:\n  $a = \"alpha\"\n  $b = \"beta\"\n  $c = \"gamma\"\n condition:\n  $a and ($b or $c)\n}",
             "sysmon",
         )
         .unwrap();
+        assert_eq!(rule["detection"]["condition"], "sel1 and (sel2 or sel3)");
+        assert!(!report
+            .iter()
+            .any(|l| l.contains("condition preserved only approximately")));
+        assert_eq!(rule["x_yar2sig"]["review_required"], false);
+    }
+
+    #[test]
+    fn conditions_with_counts_and_nesting_are_expanded_exactly() {
+        // `2 of them` means "at least 2": the OR of every pair.
+        let (rule, report) = convert(
+            "rule Count {\n strings:\n  $a = \"alpha\"\n  $b = \"beta\"\n  $c = \"gamma\"\n  $d = \"delta\"\n condition:\n  2 of them\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["condition"],
+            "(sel1 and sel2) or (sel1 and sel3) or (sel1 and sel4) or (sel2 and sel3) or (sel2 and sel4) or (sel3 and sel4)"
+        );
+        assert!(!report
+            .iter()
+            .any(|l| l.contains("condition preserved only approximately")));
+
+        let (rule, _) = convert(
+            "rule AllPrefix {\n strings:\n  $a1 = \"alpha\"\n  $a2 = \"beta\"\n  $b = \"gamma\"\n condition:\n  all of ($a*) and $b\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(rule["detection"]["condition"], "sel1 and sel2 and sel3");
+
+        // A count over a selector list uses the matched selectors, not the
+        // first N selectors of the rule.
+        let (rule, _) = convert(
+            "rule Tail {\n strings:\n  $a = \"alpha\"\n  $b = \"beta\"\n  $c = \"gamma\"\n  $d = \"delta\"\n  $e = \"epsilon\"\n condition:\n  2 of ($c, $d, $e)\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["condition"],
+            "(sel3 and sel4) or (sel3 and sel5) or (sel4 and sel5)"
+        );
+
+        let (rule, _) = convert(
+            "rule Prefix {\n strings:\n  $a = \"alpha\"\n  $b1 = \"beta\"\n  $b2 = \"gamma\"\n  $b3 = \"delta\"\n condition:\n  2 of ($b*)\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["condition"],
+            "(sel2 and sel3) or (sel2 and sel4) or (sel3 and sel4)"
+        );
+
+        let (rule, _) = convert(
+            "rule Nested {\n strings:\n  $a = \"alpha\"\n  $b = \"beta\"\n  $c = \"gamma\"\n  $d = \"delta\"\n condition:\n  ($a or $b) and not ($c and $d)\n}",
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["condition"],
+            "(sel1 or sel2) and not (sel3 and sel4)"
+        );
+
+        // A construct outside the supported subset still falls back to the
+        // rule's any/all sense with a warning.
+        let (rule, report) = convert(
+            "rule Approx {\n strings:\n  $a = \"alpha\"\n  $b = \"beta\"\n condition:\n  filesize < 1MB and ($a or $b)\n}",
+            "sysmon",
+        )
+        .unwrap();
         assert!(report
             .iter()
-            .any(|l| l.contains("YARA condition preserved only approximately")));
-        assert_eq!(rule["x_yar2sig"]["review_required"], true);
+            .any(|l| l.contains("condition preserved only approximately")));
+        assert_eq!(rule["detection"]["condition"], "sel1 or sel2");
+    }
+
+    #[test]
+    fn sigma_text_escapes_wildcards_and_backslashes() {
+        let (rule, _) = convert(
+            r#"rule Escape {
+ strings:
+  $a = "a*b?c"
+  $b = /a*b?c/
+  $c = "plain*"
+  $d = "foo\\"
+ condition:
+  all of them
+}"#,
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["sel1"],
+            json!({"CommandLine|contains": "a\\*b\\?c"})
+        );
+        assert_eq!(
+            rule["detection"]["sel2"],
+            json!({"CommandLine|re": "a*b?c"})
+        );
+        assert_eq!(
+            rule["detection"]["sel3"],
+            json!({"CommandLine|contains": "plain\\*"})
+        );
+        // A backslash makes the pattern a path, which maps to three fields;
+        // every selection carries the escaped backslash.
+        assert_eq!(
+            rule["detection"]["sel4_1"],
+            json!({"Image|contains": "foo\\\\"})
+        );
+        assert_eq!(
+            rule["detection"]["sel4_3"],
+            json!({"CommandLine|contains": "foo\\\\"})
+        );
+        assert_eq!(
+            rule["detection"]["condition"],
+            "sel1 and sel2 and sel3 and 1 of sel4_*"
+        );
     }
 
     #[test]

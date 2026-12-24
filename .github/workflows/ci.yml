@@ -32,9 +32,45 @@ jobs:
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Fidelity gate
-        run: cargo run --locked --quiet -- fidelity --min-score 75
+        run: |
+          set -o pipefail
+          cargo run --locked --quiet -- fidelity --min-score 75 | tee fidelity-embedded.txt
       - name: Fidelity report (JSON)
-        run: cargo run --locked --quiet -- fidelity --format json
+        run: cargo run --locked --quiet -- fidelity --format json > fidelity-embedded.json
+      - name: Upload fidelity report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fidelity-embedded-report
+          path: |
+            fidelity-embedded.txt
+            fidelity-embedded.json
+          if-no-files-found: error
+          retention-days: 30
+
+  public-corpus:
+    name: Public corpus fidelity benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Fetch pinned public corpus
+        run: ./scripts/fetch-public-corpus.sh --dest .corpus/yara-rules
+      - name: Public corpus gate
+        run: |
+          set -o pipefail
+          cargo run --locked --quiet -- fidelity --corpus .corpus/yara-rules --pipeline sysmon --min-score 40 | tee fidelity-public.txt
+      - name: Public corpus report (JSON)
+        run: cargo run --locked --quiet -- fidelity --corpus .corpus/yara-rules --pipeline sysmon --format json > fidelity-public.json
+      - name: Upload fidelity report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fidelity-public-report
+          path: |
+            fidelity-public.txt
+            fidelity-public.json
+          if-no-files-found: error
+          retention-days: 30
 
   cli-smoke:
     name: CLI smoke test

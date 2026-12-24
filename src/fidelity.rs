@@ -9,7 +9,7 @@
 //! third-party ruleset; `--corpus DIR` runs the same measurement on a checkout
 //! of a public corpus such as YARA-Rules/rules or Elastic protections-artifacts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use crate::parser::{self, DEFAULT_MAX_PATTERNS, DEFAULT_MAX_PATTERN_LENGTH};
 use crate::sig2yar::{self, ReverseOptions};
 use crate::Error;
 
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "1.1";
 
 /// The built-in corpus: file name and YARA source, embedded at build time so
 /// the benchmark runs from the installed binary.
@@ -120,7 +120,10 @@ fn yara_files(root: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Read every `.yar` / `.yara` file under `path`; a file is one rule.
+/// Read every `.yar` / `.yara` file under `path`. A file may contain more than
+/// one rule (as in public rulesets such as YARA-Rules): each rule is measured
+/// separately. A single-rule file keeps its file name; a rule from a
+/// multi-rule file is named `<file>#<rule name>`.
 pub fn load_corpus(path: &Path) -> Result<Vec<CorpusRule>, Error> {
     if !path.exists() {
         return Err(Error(format!("No YARA files found at {}", path.display())));
@@ -134,26 +137,54 @@ pub fn load_corpus(path: &Path) -> Result<Vec<CorpusRule>, Error> {
     if files.is_empty() {
         return Err(Error(format!("No YARA files found at {}", path.display())));
     }
-    files
-        .iter()
-        .map(|file| {
-            let source = std::fs::read_to_string(file)
-                .map_err(|e| Error(format!("{}: {e}", file.display())))?;
-            let relative = if path.is_dir() {
-                file.strip_prefix(path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .ok()
+    let mut seen = BTreeSet::new();
+    let mut corpus = Vec::new();
+    for file in &files {
+        let source =
+            std::fs::read_to_string(file).map_err(|e| Error(format!("{}: {e}", file.display())))?;
+        let relative = if path.is_dir() {
+            file.strip_prefix(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .ok()
+        } else {
+            None
+        };
+        let file_name = relative.unwrap_or_else(|| {
+            file.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.display().to_string())
+        });
+        let blocks = parser::split_rules(&source);
+        let blocks = if blocks.is_empty() {
+            vec![source]
+        } else {
+            blocks
+        };
+        let multiple = blocks.len() > 1;
+        for (index, block) in blocks.into_iter().enumerate() {
+            let rule_name =
+                parser::rule_name(&block).unwrap_or_else(|| format!("rule{}", index + 1));
+            let base = if multiple {
+                format!("{file_name}#{rule_name}")
             } else {
-                None
+                file_name.clone()
             };
-            let name = relative.unwrap_or_else(|| {
-                file.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| file.display().to_string())
+            let mut name = base.clone();
+            let mut suffix = 2;
+            while !seen.insert(name.clone()) {
+                name = format!("{base}#{suffix}");
+                suffix += 1;
+            }
+            corpus.push(CorpusRule {
+                name,
+                source: block,
             });
-            Ok(CorpusRule { name, source })
-        })
-        .collect()
+        }
+    }
+    if corpus.is_empty() {
+        return Err(Error(format!("No YARA files found at {}", path.display())));
+    }
+    Ok(corpus)
 }
 
 /// How often each YARA modifier was mapped, ignored, left unmapped, or only
@@ -219,7 +250,12 @@ pub struct RuleReport {
 pub struct FidelityReport {
     pub pipeline: String,
     pub corpus: String,
+    /// Rules in the corpus, including rules that could not be parsed.
     pub rules: usize,
+    /// Rules that parsed and were measured.
+    pub measured: usize,
+    /// Rules that could not be parsed and were left out of the score.
+    pub skipped: Vec<SkippedRule>,
     pub patterns: usize,
     pub exact_patterns: usize,
     pub approximate_patterns: usize,
@@ -240,6 +276,13 @@ pub struct FidelityReport {
     pub round_trip_score: u8,
     pub backend_score: u8,
     pub rules_detail: Vec<RuleReport>,
+}
+
+/// One corpus rule that could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedRule {
+    pub name: String,
+    pub error: String,
 }
 
 fn increment(map: &mut BTreeMap<String, usize>, key: impl Into<String>) {
@@ -316,11 +359,13 @@ pub fn run(
     corpus_label: &str,
 ) -> Result<FidelityReport, Error> {
     // Fail early on an unknown pipeline, as `convert` does.
-    crate::load_mapping(pipeline)?;
+    let mapping = crate::load_mapping(pipeline)?;
     let sigma_cli = backends::find_sigma().is_some();
     let mut modifiers = ModifierCoverage::default();
     let mut conditions = ConditionCoverage::default();
     let mut rules_detail = Vec::new();
+    let mut skipped: Vec<SkippedRule> = Vec::new();
+    let mut measured_names: Vec<String> = Vec::new();
     let mut backends_rules: Vec<Vec<Option<usize>>> = vec![Vec::new(); backends::BACKENDS.len()];
     let (mut patterns, mut exact_patterns, mut approximate_patterns, mut unmapped_patterns) =
         (0, 0, 0, 0);
@@ -328,12 +373,22 @@ pub fn run(
     let (mut round_trip_ok, mut round_trip_values, mut round_trip_expected) = (0, 0, 0);
 
     for rule in corpus {
-        let parsed = parser::parse_yara_rule(
+        let parsed = match parser::parse_yara_rule(
             &rule.source,
             DEFAULT_MAX_PATTERNS,
             DEFAULT_MAX_PATTERN_LENGTH,
-        )?;
-        let (sigma, warnings) = emitter::emit_sigma(&parsed, &crate::load_mapping(pipeline)?);
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                skipped.push(SkippedRule {
+                    name: rule.name.clone(),
+                    error: error.0,
+                });
+                continue;
+            }
+        };
+        measured_names.push(rule.name.clone());
+        let (sigma, warnings) = emitter::emit_sigma(&parsed, &mapping);
 
         conditions.total += 1;
         for construct in condition_constructs(&parsed.condition_raw) {
@@ -505,6 +560,13 @@ pub fn run(
     }
 
     let rules = corpus.len();
+    let measured = measured_names.len();
+    if measured == 0 {
+        return Err(Error(format!(
+            "No YARA rules in {} could be parsed",
+            corpus_label
+        )));
+    }
     let backend_coverage: Vec<BackendCoverage> = backends::BACKENDS
         .iter()
         .enumerate()
@@ -525,9 +587,10 @@ pub fn run(
                     .enumerate()
                     .filter(|(_, result)| result.is_none())
                     .map(|(rule, _)| {
-                        corpus
+                        measured_names
                             .get(rule)
-                            .map_or_else(|| format!("rule {rule}"), |r| r.name.clone())
+                            .cloned()
+                            .unwrap_or_else(|| format!("rule {rule}"))
                     })
                     .collect(),
             }
@@ -536,10 +599,10 @@ pub fn run(
 
     let pattern_score = ratio(exact_patterns, patterns);
     let condition_score = ratio(conditions.exact, conditions.total);
-    let round_trip_score = ratio(round_trip_ok, rules);
+    let round_trip_score = ratio(round_trip_ok, measured);
     let backend_score = ratio(
         backend_coverage.iter().map(|b| b.queries).sum(),
-        rules * backends::BACKENDS.len(),
+        measured * backends::BACKENDS.len(),
     );
     let score = ((f64::from(pattern_score) * 0.45)
         + (f64::from(condition_score) * 0.25)
@@ -551,6 +614,8 @@ pub fn run(
         pipeline: pipeline.to_string(),
         corpus: corpus_label.to_string(),
         rules,
+        measured,
+        skipped,
         patterns,
         exact_patterns,
         approximate_patterns,
@@ -588,7 +653,16 @@ impl FidelityReport {
         json!({
             "schema_version": SCHEMA_VERSION,
             "pipeline": self.pipeline,
-            "corpus": {"source": self.corpus, "rules": self.rules},
+            "corpus": {
+                "source": self.corpus,
+                "rules": self.rules,
+                "measured_rules": self.measured,
+                "skipped_rules": self.skipped.len(),
+            },
+            "skipped": self.skipped.iter().map(|rule| json!({
+                "source": rule.name,
+                "error": rule.error,
+            })).collect::<Vec<_>>(),
             "score": self.score,
             "breakdown": {
                 "patterns": self.pattern_score,
@@ -661,10 +735,21 @@ impl FidelityReport {
     /// Human-readable report for the terminal.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!(
-            "YARA -> Sigma fidelity: {} rules, {} patterns (pipeline {})\n",
-            self.rules, self.patterns, self.pipeline
-        ));
+        if self.skipped.is_empty() {
+            out.push_str(&format!(
+                "YARA -> Sigma fidelity: {} rules, {} patterns (pipeline {})\n",
+                self.rules, self.patterns, self.pipeline
+            ));
+        } else {
+            out.push_str(&format!(
+                "YARA -> Sigma fidelity: {} rules ({} measured, {} skipped), {} patterns (pipeline {})\n",
+                self.rules,
+                self.measured,
+                self.skipped.len(),
+                self.patterns,
+                self.pipeline
+            ));
+        }
         out.push_str(&format!(
             "  patterns: {} exact ({}%), {} approximate ({}%), {} unmapped ({}%)\n",
             self.exact_patterns,
@@ -688,7 +773,7 @@ impl FidelityReport {
         out.push_str(&format!(
             "  round trip (Sigma -> YARA): {} of {} rules parse and keep every text pattern ({} of {} values)\n",
             self.round_trip_ok,
-            self.rules,
+            self.measured,
             self.round_trip_values,
             self.round_trip_expected,
         ));
@@ -739,6 +824,18 @@ impl FidelityReport {
                     .join(", ")
             ));
         }
+        if !self.skipped.is_empty() {
+            out.push_str(&format!("  skipped rules: {}\n", self.skipped.len()));
+            for rule in self.skipped.iter().take(10) {
+                out.push_str(&format!("    {}: {}\n", rule.name, rule.error));
+            }
+            if self.skipped.len() > 10 {
+                out.push_str(&format!(
+                    "    ... and {} more (see --format json)\n",
+                    self.skipped.len() - 10
+                ));
+            }
+        }
         out.push_str("  backends (fallback queries; sigma-cli not run):\n");
         for backend in &self.backends {
             out.push_str(&format!(
@@ -746,7 +843,7 @@ impl FidelityReport {
                 backend.backend,
                 backend.label,
                 backend.queries,
-                self.rules,
+                self.measured,
                 backend.patterns_covered,
                 self.patterns,
                 if backend.failed_rules.is_empty() {
@@ -827,48 +924,119 @@ mod tests {
             .approximations
             .keys()
             .any(|k| k.contains("ascii and wide")));
-        // The flat boolean and `any/all/1 of them` conditions are exact.
-        assert!(report.conditions.exact >= 8, "{}", report.conditions.exact);
+        // Flat booleans, parentheses, wildcard selectors and `2 of them` are
+        // exact; only `filesize`, `at` and the `#` count remain approximated.
+        assert!(report.conditions.exact >= 11, "{}", report.conditions.exact);
+        assert_eq!(report.conditions.approximate, 3);
         // Every backend produces a fallback query for every rule, and every
         // extracted pattern is included in it.
         for backend in &report.backends {
-            assert_eq!(backend.queries, report.rules, "{}", backend.backend);
+            assert_eq!(backend.queries, report.measured, "{}", backend.backend);
             assert!(backend.failed_rules.is_empty(), "{}", backend.backend);
         }
-        // The round trip keeps every text pattern that Sigma does not read as
-        // a wildcard: the pipe pattern and the URL with `?` are the difference.
-        assert_eq!(report.round_trip_ok, report.rules - 1);
-        assert_eq!(report.round_trip_values, report.round_trip_expected - 1);
+        // Text escapes (`\*`, `\?`, `\\`) keep every text pattern literal, so
+        // the reverse converter recalls all of them.
+        assert_eq!(report.round_trip_ok, report.rules);
+        assert_eq!(report.round_trip_values, report.round_trip_expected);
         assert_eq!(report.unmapped_patterns, 0);
         // Both constructs with no Sigma equivalent are reported, not hidden.
         assert!(!report.conditions.approximated.is_empty());
         assert!(report.modifiers.unmapped.contains_key("fullword"));
-        assert!(report.score >= 70, "score {}", report.score);
+        assert!(report.skipped.is_empty());
+        assert!(report.score >= 80, "score {}", report.score);
         // The JSON shape carries the same numbers.
         let json = report.to_json();
         assert_eq!(json["schema_version"], SCHEMA_VERSION);
         assert_eq!(json["score"], json!(report.score));
         assert_eq!(json["rules"].as_array().unwrap().len(), corpus.len());
+        assert_eq!(json["corpus"]["measured_rules"], json!(report.measured));
+        assert_eq!(json["corpus"]["skipped_rules"], json!(0));
+        assert_eq!(json["skipped"], json!([]));
     }
 
     #[test]
     fn condition_rewrite_is_exact_only_for_supported_forms() {
-        assert!(emitter::condition_exact(
-            &parser::parse_yara_rule(
-                "rule R {\n strings:\n  $a = \"a\"\n  $b = \"b\"\n condition:\n  $a and not $b\n}",
-                DEFAULT_MAX_PATTERNS,
-                DEFAULT_MAX_PATTERN_LENGTH
+        let exact = |condition: &str| {
+            emitter::condition_exact(
+                &parser::parse_yara_rule(
+                    &format!(
+                        "rule R {{\n strings:\n  $a = \"a\"\n  $b = \"b\"\n  $c = \"c\"\n  $d = \"d\"\n condition:\n  {condition}\n}}"
+                    ),
+                    DEFAULT_MAX_PATTERNS,
+                    DEFAULT_MAX_PATTERN_LENGTH,
+                )
+                .unwrap(),
             )
-            .unwrap()
-        ));
-        assert!(!emitter::condition_exact(
-            &parser::parse_yara_rule(
-                "rule R {\n strings:\n  $a = \"a\"\n condition:\n  filesize < 1MB and $a\n}",
-                DEFAULT_MAX_PATTERNS,
-                DEFAULT_MAX_PATTERN_LENGTH
-            )
-            .unwrap()
-        ));
+        };
+        for condition in [
+            "$a and not $b",
+            "$a and ($b or $c)",
+            "($a or $b) and not ($c and $d)",
+            "1 of ($a*)",
+            "all of ($a, $b)",
+            "2 of them",
+            "2 of ($a, $b, $c)",
+            "any of them",
+            "all of them",
+        ] {
+            assert!(exact(condition), "expected exact: {condition}");
+        }
+        for condition in [
+            "filesize < 1MB and $a",
+            "#a > 1 and $b",
+            "$a at 0 or $b",
+            "$a in (0..10)",
+            "uint16(0) == 0x5a4d and $a",
+            "for any of them : ( $a in (0..10) )",
+            "$a matches /x/",
+            "$missing",
+            "2 of ($missing*)",
+        ] {
+            assert!(!exact(condition), "expected approximate: {condition}");
+        }
+    }
+
+    #[test]
+    fn multi_rule_files_are_split_and_unparseable_rules_are_skipped() {
+        let dir = tempfile_dir("fidelity-multi");
+        std::fs::write(
+            dir.join("pack.yar"),
+            "rule One {\n strings:\n  $a = \"alpha\"\n condition:\n  $a\n}\nrule Two {\n strings:\n  $b = \"beta\"\n condition:\n  $b\n}\n",
+        )
+        .unwrap();
+        let loaded = load_corpus(&dir).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "pack.yar#One");
+        assert_eq!(loaded[1].name, "pack.yar#Two");
+        let report = run(&loaded, "sysmon", dir.to_str().unwrap()).unwrap();
+        assert_eq!(report.rules, 2);
+        assert_eq!(report.measured, 2);
+        assert!(report.skipped.is_empty());
+        assert!(report.rules_detail.iter().all(|rule| rule.condition_exact));
+
+        // One over-long pattern makes a rule unparseable: the benchmark keeps
+        // measuring the rest and reports the skip instead of aborting.
+        let long = "A".repeat(DEFAULT_MAX_PATTERN_LENGTH + 1);
+        std::fs::write(
+            dir.join("broken.yar"),
+            format!(
+                "rule Broken {{\n strings:\n  $a = \"{long}\"\n condition:\n  $a\n}}\nrule Fine {{\n strings:\n  $b = \"beta\"\n condition:\n  $b\n}}\n"
+            ),
+        )
+        .unwrap();
+        let loaded = load_corpus(&dir).unwrap();
+        assert_eq!(loaded.len(), 4);
+        let report = run(&loaded, "sysmon", dir.to_str().unwrap()).unwrap();
+        assert_eq!(report.rules, 4);
+        assert_eq!(report.measured, 3);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].name, "broken.yar#Broken");
+        assert!(report.skipped[0].error.contains("maximum length"));
+        assert!(report.to_text().contains("3 measured, 1 skipped"));
+        let json = report.to_json();
+        assert_eq!(json["corpus"]["skipped_rules"], json!(1));
+        assert_eq!(json["skipped"][0]["source"], "broken.yar#Broken");
+        assert_eq!(json["rules"].as_array().unwrap().len(), 3);
     }
 
     #[test]

@@ -342,9 +342,12 @@ fn fidelity_report_gate_and_custom_corpus() {
     let (code, out, _) = run(&["fidelity", "--format", "json"]);
     assert_eq!(code, 0);
     let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["schema_version"], "1.0");
+    assert_eq!(report["schema_version"], "1.1");
     assert_eq!(report["corpus"]["source"], "embedded");
     assert_eq!(report["corpus"]["rules"], 14);
+    assert_eq!(report["corpus"]["measured_rules"], 14);
+    assert_eq!(report["corpus"]["skipped_rules"], 0);
+    assert_eq!(report["skipped"], serde_json::json!([]));
     assert_eq!(report["rules"].as_array().unwrap().len(), 14);
     assert_eq!(report["backends"].as_array().unwrap().len(), 7);
     let score = report["score"].as_u64().unwrap();
@@ -371,6 +374,26 @@ fn fidelity_report_gate_and_custom_corpus() {
     assert_eq!(report["rules"][0]["source"], "custom.yar");
     assert_eq!(report["conditions"]["exact"], 1);
     assert_eq!(report["modifiers"]["mapped"]["wide"], 1);
+
+    // A public-style file with several rules is measured rule by rule.
+    fs::write(
+        dir.join("multi.yar"),
+        "rule One {\n strings:\n  $a = \"alpha\"\n condition:\n  $a\n}\nrule Two {\n strings:\n  $b = \"beta\"\n condition:\n  $b\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = run(&["fidelity", "--corpus", s(&dir), "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["corpus"]["rules"], 3);
+    assert_eq!(report["corpus"]["measured_rules"], 3);
+    let sources: Vec<&str> = report["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| rule["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(sources, ["custom.yar", "multi.yar#One", "multi.yar#Two"]);
+    assert_eq!(report["conditions"]["exact"], 3);
 
     let (code, _, err) = run(&["fidelity", "--corpus", s(&dir.join("missing"))]);
     assert_eq!(code, 1);

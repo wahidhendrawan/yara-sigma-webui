@@ -23,6 +23,8 @@
 - Transforms parsed rule + mapping → Sigma rule as an ordered `serde_json::Value` (YAML-ready)
 - Extracts MITRE ATT&CK techniques from meta fields → tags
 - Generates detection selections per pattern with field/operator mapping
+- Escapes Sigma wildcards and backslashes (`\*`, `\?`, `\\`) in text values so YARA bytes match literally
+- Rewrites YARA conditions into Sigma conditions: flat `and`/`or`/`not`, parentheses, `any`/`all`/`N` `of them` and `of` selector sets with `*` wildcards; `N of` expands to the OR of N-combinations (capped at 64 terms)
 - Calculates quality score (0–100) based on pattern count, complexity, warnings
 - Adds `x_yar2sig` metadata block with confidence, review flag, warnings
 
@@ -32,12 +34,13 @@
 - Maps each backend to fallback field + escape rules; concurrent `sigma-cli` runs are capped by `YAR2SIG_SIGMA_CONCURRENCY`
 
 **Reverse converter** (`src/sig2yar.rs`)
-- Best-effort Sigma → YARA: scalar extraction, wildcard/regex handling, boolean condition parsing, explicit warnings
+- Best-effort Sigma → YARA: scalar extraction, Sigma escape decoding (`\*`, `\?`, `\\`), wildcard/regex handling, boolean condition parsing, explicit warnings
 
 **Fidelity benchmark** (`src/fidelity.rs`, `fidelity/corpus/`)
-- Runs an embedded 14-rule corpus (or `--corpus DIR`) through YARA → Sigma → YARA and every backend's fallback query
+- Runs an embedded 14-rule corpus (or `--corpus DIR`, splitting multi-rule files and listing unparseable rules as skipped) through YARA → Sigma → YARA and every backend's fallback query
 - Reports exact / approximate / unmapped patterns, mapped and unmapped YARA modifiers, exact and approximated condition constructs, round-trip value recall and per-backend coverage
-- Weighted score (patterns 45%, conditions 25%, round trip 20%, backends 10%), a `--min-score` CI gate, and JSON output for tracking a corpus over time
+- Weighted score (patterns 45%, conditions 25%, round trip 20%, backends 10%), `--min-score` CI gates, and JSON (schema 1.1) for tracking a corpus over time
+- `scripts/fetch-public-corpus.sh` downloads a pinned YARA-Rules/rules checkout for the public CI benchmark; reports are uploaded as workflow artifacts
 
 **CLI** (`src/cli.rs`) and **web server** (`src/web.rs`)
 - clap subcommands `convert`, `pipelines`, `query`, `reverse`, `fidelity`, `serve`
@@ -98,6 +101,8 @@ yar2sig serve --host 127.0.0.1 --port 8000
 
 # Measure conversion fidelity over the embedded corpus or a directory
 yar2sig fidelity [--corpus DIR] [--format text|json] [--min-score 75]
+# Public corpus: scripts/fetch-public-corpus.sh --dest .corpus/yara-rules
+# then: yar2sig fidelity --corpus .corpus/yara-rules --min-score 40
 ```
 
 ### Library API
@@ -153,7 +158,7 @@ docker compose up -d  # http://127.0.0.1:8000
 
 Each rule receives a confidence score (0–100):
 - **Start**: 100 points
-- **Deduct**: –70 (no patterns), –15 per hex/regex pattern, –5 per warning, –20 if complex condition
+- **Deduct**: –70 (no patterns), –15 per hex/regex pattern, –5 per warning, –20 if a complex condition is only approximated (–10 for a simple condition that is only approximated); exact rewritten conditions carry no condition penalty
 - **Label**: High (80+), Medium (55–79), Low (<55)
 - Review required if score < 80 or warnings present
 
