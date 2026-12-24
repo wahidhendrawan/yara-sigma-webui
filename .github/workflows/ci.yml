@@ -24,6 +24,18 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  fidelity:
+    name: Conversion fidelity benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Fidelity gate
+        run: cargo run --locked --quiet -- fidelity --min-score 75
+      - name: Fidelity report (JSON)
+        run: cargo run --locked --quiet -- fidelity --format json
+
   cli-smoke:
     name: CLI smoke test
     runs-on: ubuntu-latest
@@ -40,6 +52,7 @@ jobs:
           ./target/release/yar2sig query samples/malware.yar -b splunk
           ./target/release/yar2sig convert samples/malware.yar -o /tmp/sigma
           ./target/release/yar2sig reverse /tmp/sigma -o /tmp/yara
+          ./target/release/yar2sig fidelity --min-score 75
 
   docker:
     name: Docker build + healthcheck

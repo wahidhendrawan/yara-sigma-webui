@@ -51,6 +51,11 @@ docker compose up -d --build   # → http://127.0.0.1:8000
   classified and mapped.
 - **Conversion confidence** — generated rules include a `x_yar2sig` quality
   block with confidence score, warnings, and review-required status.
+- **Conversion fidelity benchmark** — `yar2sig fidelity` runs an embedded
+  14-rule corpus (or a public corpus with `--corpus DIR`) through
+  YARA → Sigma → YARA and every backend's fallback query, reporting exact,
+  approximated and unmapped patterns, modifiers and condition constructs, with
+  a `--min-score` gate CI runs on every push. See [`docs/fidelity.md`](docs/fidelity.md).
 - **Safer fallback queries** — backend fallback queries escape quotes,
   backslashes, Lucene special characters, and SQL-like wildcard characters.
 - **YARA Sigma Studio** — focused YARA-to-Sigma workbench with `.yar` import,
@@ -182,6 +187,11 @@ yar2sig reverse sigma-rule.yml -v
 
 # Reverse: Omit conversion warnings from YARA output
 yar2sig reverse sigma-rule.yml --no-comments
+
+# Conversion fidelity benchmark (embedded corpus, or --corpus DIR)
+yar2sig fidelity
+yar2sig fidelity --format json
+yar2sig fidelity --corpus ../YARA-Rules/rules --min-score 60
 ```
 
 `yar2sig` is `./target/release/yar2sig` after `cargo build --release`, or on PATH
@@ -211,6 +221,30 @@ The `reverse` command provides **best-effort** Sigma-to-YARA conversion. Since S
 - ❌ Cannot represent negation, field references, or complex Sigma transformations
 
 **Always review generated YARA rules before deployment.** The converter never silently claims exact equivalence.
+
+### 📐 Conversion Fidelity
+
+`yar2sig fidelity` measures what survives the YARA → Sigma → YARA round trip and
+the fallback query of each backend, instead of leaving the gaps undocumented:
+
+- **Pattern mapping** — text, regex and hex patterns; which YARA modifiers map
+  (`wide`, `base64`, `nocase`, regex flags `i`/`m`/`s`) and which do not
+  (`xor`, `fullword`, custom base64 alphabets, `ascii wide` together).
+- **Condition coverage** — exact forms (`any of them`, `all of them`,
+  `$a and not $b`, ...) and the constructs that are only approximated
+  (parentheses, `1 of ($a*)`, `N of them`, `filesize`, `at`, `in`, counts,
+  integer reads, loops).
+- **Per-backend coverage** — every rule gets a fallback query for all seven
+  backends, offline and deterministically; whether `sigma-cli` is on PATH and
+  which backends have a native target are reported separately.
+- **CI gate** — `--min-score N` exits 1 below the threshold; CI runs the
+  benchmark on every push and pull request.
+
+Current result on the embedded corpus (`sysmon` pipeline): **79/100**, with 34
+of 42 patterns exact, 8 conditions exact of 14, and 13 of 14 round trips
+keeping every text pattern. The full per-construct breakdown, the mapped and
+unmapped modifier table, and the semantic limits are in
+[`docs/fidelity.md`](docs/fidelity.md).
 
 ---
 
@@ -321,8 +355,9 @@ cargo test                                   # unit, CLI and HTTP API tests
 cargo clippy --all-targets -- -D warnings    # lint
 ```
 
-GitHub Actions CI runs `cargo fmt --check`, clippy, the tests, a CLI smoke test,
-and a Docker image build + healthcheck.
+GitHub Actions CI runs `cargo fmt --check`, clippy, the tests, the fidelity
+benchmark (`yar2sig fidelity --min-score 75`), a CLI smoke test, and a Docker
+image build + healthcheck.
 
 ---
 

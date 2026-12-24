@@ -17,6 +17,28 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Conversion fidelity benchmark** — `yar2sig fidelity [--corpus DIR] [--format text|json] [--min-score N]`
+  runs a corpus of YARA rules through YARA → Sigma → YARA and every backend's fallback query, and
+  reports exact / approximate / unmapped patterns, mapped and unmapped YARA modifiers, exact and
+  approximated condition constructs, round-trip value recall and per-backend coverage. The built-in
+  corpus is 14 representative rules under `fidelity/corpus/` (one for each construct, including the
+  ones with no equivalent); `--corpus` measures a public corpus instead. CI runs the benchmark with
+  `--min-score 75` on every push and pull request. See [`docs/fidelity.md`](docs/fidelity.md).
+
+### Changed
+- **YARA → Sigma conversion fidelity**
+  - String modifiers map to Sigma modifiers where one exists: `wide` → `|wide`, `base64` →
+    `|base64offset`, `base64wide` → `|wide|base64offset`, `nocase` → Sigma's default
+    case-insensitive matching, and regex flags `i`/`m`/`s` → `|re|i`/`|re|m`/`|re|s`. `ascii` and
+    `private` are recognised as no-ops; `xor`, `fullword`, a custom base64 alphabet and `ascii wide`
+    together are reported with a warning instead of being silently dropped.
+  - Conditions over `$strings` with `and` / `or` / `not` (`$a and not $b`, `$a or $b or $c`) and
+    `any of them` / `all of them` / `1 of them` are rewritten into the exact Sigma condition
+    instead of being joined by the rule's `any` / `all` sense. A condition outside that subset
+    (parentheses, `1 of ($a*)`, `N of them`, `filesize`, `at`, `in`, counts) keeps the previous
+    approximation and now always carries a warning.
+
 ## [4.0.0] - 2026-11-08
 
 ### Changed
