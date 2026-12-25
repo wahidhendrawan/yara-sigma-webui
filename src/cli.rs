@@ -347,7 +347,8 @@ fn query(args: &QueryArgs) -> i32 {
         .map_err(|e| e.0)?;
         let (rule, _) =
             emitter::emit_sigma(&parsed, &load_mapping(&args.pipeline).map_err(|e| e.0)?);
-        backends::generate_query(&args.backend, &rule, &parsed.values()).map_err(|e| e.to_string())
+        backends::generate_query_patterns(&args.backend, &rule, &backends::patterns_for(&parsed))
+            .map_err(|e| e.to_string())
     };
     match run() {
         Ok(query) => {

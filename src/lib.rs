@@ -1,7 +1,8 @@
 //! yar2sig — YARA <-> Sigma conversion library.
 //!
 //! YARA -> Sigma: [`parser::parse_yara_rule`], [`emitter::emit_sigma`], [`convert`],
-//! [`convert_all`], [`backends::generate_query`]. Sigma -> YARA (best-effort):
+//! [`convert_all`], [`backends::generate_query_patterns`] (and the plain-string
+//! [`backends::generate_query`]). Sigma -> YARA (best-effort):
 //! [`sig2yar::convert_sigma_to_yara`], [`sig2yar::convert_sigma_text`],
 //! [`sig2yar::convert_sigma_file`]. Mapping pipelines are embedded from `mappings/`.
 

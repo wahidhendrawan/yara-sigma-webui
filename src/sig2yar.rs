@@ -1245,6 +1245,14 @@ mod tests {
             "selection",
         ));
         assert!(!yara.contains("nocase"));
+        // Emitted rules place `cased` between transformations and `contains`;
+        // the reverse converter must keep the value and drop `nocase`.
+        let (yara, _) = convert(&rule(
+            "CasedContains",
+            "  selection:\n    CommandLine|wide|cased|contains: 'a\\*b'",
+            "selection",
+        ));
+        assert!(yara.contains("$s_selection_1 = \"a*b\" wide"));
         let (yara, _) = convert(&rule(
             "UTF16",
             "  selection:\n    field|utf16: value",

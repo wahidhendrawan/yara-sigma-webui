@@ -6,6 +6,9 @@ on:
     paths:
       - "docs/**"
       - ".github/workflows/pages.yml"
+  schedule:
+    # Refresh the published fidelity benchmark every Monday.
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -25,6 +28,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Fetch pinned public corpus
+        run: ./scripts/fetch-public-corpus.sh --dest .corpus/yara-rules
+      - name: Publish fidelity benchmark reports
+        run: |
+          set -o pipefail
+          mkdir -p docs/benchmarks
+          cargo run --locked --quiet -- fidelity --format json --min-score 75 > docs/benchmarks/embedded.json
+          cargo run --locked --quiet -- fidelity --corpus .corpus/yara-rules --pipeline sysmon --format json --min-score 40 > docs/benchmarks/public.json
+          python3 scripts/benchmark-summary.py docs/benchmarks
+      - name: Upload fidelity reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fidelity-published-report
+          path: |
+            docs/benchmarks/embedded.json
+            docs/benchmarks/embedded-summary.json
+            docs/benchmarks/public.json
+            docs/benchmarks/public-summary.json
+          if-no-files-found: error
+          retention-days: 90
       - name: Setup Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Upload landing page artifact

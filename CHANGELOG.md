@@ -18,6 +18,18 @@ versioning follows [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Case-aware conversion** — YARA text strings are case-sensitive by default, so patterns with
+  letters now carry Sigma's `|cased`; `nocase` stays on Sigma's default case-insensitive matching.
+  Kusto fallbacks use `contains_cs` and QRadar AQL fallbacks use `LIKE` for case-sensitive
+  patterns; the remaining five fallbacks and the pinned native targets are case-insensitive and
+  reported as such (`case_sensitive_fallback`, `case_sensitive_patterns`). `|cased` is removed
+  before native conversion for the pinned Lucene, Splunk and QRadar AQL backends, which reject
+  it; `yar2sig fidelity` now probes `sigma list targets` so a declared target whose plugin is
+  missing (Kusto without `pysigma-backend-kusto`) is reported as unavailable.
+- **Published benchmark page** — the Pages workflow runs both fidelity gates weekly (and on docs
+  changes), uploads `fidelity-published-report`, and publishes summaries and full JSON reports to
+  `docs/benchmark.html`; `scripts/benchmark-summary.py` builds the compact summaries. The JSON
+  schema is 1.2.
 - **Conversion fidelity benchmark** — `yar2sig fidelity [--corpus DIR] [--format text|json] [--min-score N]`
   runs a corpus of YARA rules through YARA → Sigma → YARA and every backend's fallback query, and
   reports exact / approximate / unmapped patterns, mapped and unmapped YARA modifiers, exact and
@@ -30,7 +42,7 @@ versioning follows [SemVer](https://semver.org/).
   `--min-score 40` rule by rule. `--corpus` now splits multi-rule files into one measurement per
   rule and reports rules beyond the parser limits under `skipped` instead of aborting the run.
   Both the embedded and public text/JSON reports are published as workflow artifacts
-  (`fidelity-embedded-report`, `fidelity-public-report`); the JSON schema is 1.1.
+  (`fidelity-embedded-report`, `fidelity-public-report`).
 - **Exact condition rewriting for parentheses, selectors and counts** — `$a and ($b or $c)`,
   `1 of ($a*)`, `all of ($a*)`, selector lists and `N of them` / `N of (...)` (`N > 1`, YARA's
   "at least N") now become exact Sigma conditions. Counts expand into the OR of every
@@ -43,6 +55,13 @@ versioning follows [SemVer](https://semver.org/).
   Regex values (`|re`) are passed through unchanged.
 
 ### Changed
+- **Safer fallback escaping** — Lucene-style fallbacks now escape whitespace so a multi-word value
+  stays one search term; Kusto string literals escape quotes, backslashes, newline, carriage
+  return and tab; QRadar keeps escaping `\`, `'`, `%` and `_`. Splunk's inability to escape a
+  literal `*`/`?` in a search expression is documented as a fallback limitation.
+- **Honest native target reporting** — the README/docs no longer list Kusto as a bundled native
+  target; it needs `pysigma-backend-kusto` (not in `requirements.txt`) and otherwise uses the
+  fallback. `native_available` in the fidelity report now reflects `sigma list targets`.
 - **YARA → Sigma conversion fidelity**
   - String modifiers map to Sigma modifiers where one exists: `wide` → `|wide`, `base64` →
     `|base64offset`, `base64wide` → `|wide|base64offset`, `nocase` → Sigma's default

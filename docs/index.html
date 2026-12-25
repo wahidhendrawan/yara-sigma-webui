@@ -76,6 +76,7 @@
     <p class="tagline">Convert YARA rules into Sigma rules and native SIEM/EDR queries, with automatic IOC classification, MITRE ATT&CK tagging, and a professional web workbench.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="https://github.com/wahidhendrawan/yara-sigma-webui">View on GitHub</a>
+      <a class="btn btn-secondary" href="benchmark.html">Live fidelity benchmark</a>
       <a class="btn btn-secondary" href="https://github.com/wahidhendrawan/yara-sigma-webui#-installation">Quick Start</a>
     </div>
   </header>
@@ -92,6 +93,7 @@
       <div class="card"><h3>Configurable Pipelines</h3><p>YAML mapping specs for sysmon, winsec, linux, and proxy log sources — extensible.</p></div>
       <div class="card"><h3>7 SIEM/EDR Backends</h3><p>Elastic, Splunk, Microsoft Sentinel, QRadar, Carbon Black, SentinelOne, CrowdStrike.</p></div>
       <div class="card"><h3>Conversion Confidence</h3><p>Every output includes a quality score, warnings, and review-required status.</p></div>
+      <div class="card"><h3>Published Fidelity Benchmark</h3><p><a href="benchmark.html" style="color:inherit;">A live benchmark page</a>, refreshed weekly from CI, scores the embedded corpus and the pinned public YARA-Rules/rules corpus.</p></div>
       <div class="card"><h3>Web Workbench + CLI</h3><p><code>.yar</code> import, pipeline/backend selection, batch CLI, a <strong>Detection-Rules layout</strong> that passes that repository's lint, and <strong>reverse</strong> Sigma to YARA conversion.</p></div>
     </div>
   </section>
@@ -111,7 +113,7 @@ docker compose up -d --build
       <tr><th>Backend</th><th>Conversion</th></tr>
       <tr><td>Elastic (Lucene/KQL)</td><td>Native via <code>sigma-cli</code></td></tr>
       <tr><td>Splunk SPL</td><td>Native via <code>sigma-cli</code></td></tr>
-      <tr><td>Microsoft Sentinel / Defender (KQL)</td><td>Native via <code>sigma-cli</code></td></tr>
+      <tr><td>Microsoft Sentinel / Defender (KQL)</td><td>Native via <code>sigma-cli</code> with <code>pysigma-backend-kusto</code> (fallback otherwise)</td></tr>
       <tr><td>IBM QRadar AQL</td><td>Native via <code>sigma-cli</code></td></tr>
       <tr><td>VMware Carbon Black</td><td>Fallback query</td></tr>
       <tr><td>SentinelOne Deep Visibility</td><td>Fallback query</td></tr>
