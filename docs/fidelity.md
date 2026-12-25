@@ -9,7 +9,7 @@ in the fine print.
 # The built-in corpus (14 rules, 42 patterns), human-readable
 yar2sig fidelity
 
-# Machine-readable report (schema 1.1)
+# Machine-readable report (schema 1.2)
 yar2sig fidelity --format json
 
 # Gate a pull request: exit 1 when the score drops below 75
@@ -32,6 +32,14 @@ request, and a second job downloads the pinned public corpus and runs it with
 (`fidelity-embedded-report` and `fidelity-public-report`); the CLI smoke test
 runs the embedded benchmark against the release binary.
 
+The [Pages workflow](../.github/workflows/pages.yml) also runs both gates on a
+weekly schedule (and on every docs change), publishes the results to the
+[live benchmark page](https://wahidhendrawan.github.io/yara-sigma-webui/benchmark.html),
+and uploads the full and compact JSON reports as the
+`fidelity-published-report` artifact. The page is public and always shows the
+last successful run; a failing gate blocks the deployment instead of
+publishing a lower score.
+
 ## What it measures
 
 | Component | Weight | What it answers |
@@ -45,6 +53,11 @@ The score is the weighted sum, rounded to 0-100. It is a measure of
 **structural coverage**, not of detection quality: a high score does not mean
 the generated Sigma rule detects the same events as the YARA rule, only that
 fewer constructs were silently lost. The known semantic gaps are below.
+
+Case sensitivity is reported alongside the score (how many patterns are
+case-sensitive and which fallbacks preserve case) but is not a separate weight:
+`|cased` is already part of pattern mapping, so the weights and the 86/45
+baseline stay comparable with earlier reports.
 
 ## The built-in corpus
 
@@ -88,7 +101,7 @@ licence of a corpus before redistributing it or its rules.
 | `xor` | — | **not mapped** |
 | `base64("custom")` | — (Sigma encodes the standard alphabet) | **not mapped** |
 | regex flags `i`, `m`, `s` | `\|re\|i`, `\|re\|m`, `\|re\|s` | mapped |
-| text case sensitivity (YARA default) | — | **not mapped** (see known limits) |
+| text case sensitivity (YARA default) | `\|cased` in Sigma; Kusto `contains_cs`, QRadar AQL `LIKE` in fallbacks | mapped with backend limits (see known limits) |
 | `ascii wide` together | only the ASCII form is emitted | approximated |
 | `wide` on non-ASCII text | — | approximated |
 | `base64` + `base64wide` together | only the standard base64 form | approximated |
@@ -99,6 +112,26 @@ leading backslash so they match literally instead of acting as Sigma wildcards
 or escapes. The reverse converter decodes the same escapes, so a text pattern
 containing `*`, `?` or a backslash survives the round trip unchanged. Regex
 values (`|re`) are passed through untouched.
+
+A text pattern with at least one cased letter gets `|cased` when it has no
+`nocase`; `nocase` stays on Sigma's default case-insensitive matching. Patterns
+made only of digits or punctuation carry no letter case and need no modifier.
+`|cased` comes after transformations such as `wide`/`base64offset` and before
+`contains` (`CommandLine|wide|cased|contains`), which pySigma parses as a
+case-sensitive transformed string.
+
+Fallback queries receive the raw pattern plus its YARA case sensitivity and
+escape each backend's query language:
+
+- **Lucene-style fallbacks** escape Lucene special characters and whitespace,
+  so `powershell -enc` stays one term instead of splitting into two.
+- **Kusto** escapes quotes, backslashes, newline, carriage return and tab in
+  its string literals.
+- **QRadar AQL** escapes `\`, `'`, `%` and `_` for `LIKE ... ESCAPE '\\'`.
+- **Splunk** escapes quotes and backslashes. SPL search strings cannot escape
+  a literal `*` or `?` (`\*` is not an escape in a search expression), so a
+  pattern containing them is matched as a wildcard in the fallback; that
+  limitation is not hidden.
 
 ### Condition constructs
 
@@ -147,11 +180,23 @@ limit.
 
 The per-backend section generates the fallback query for all seven backends:
 Elastic, Splunk, Kusto, QRadar, Carbon Black, SentinelOne and CrowdStrike. It
-does **not** run `sigma-cli`, so the benchmark is deterministic and offline;
-the report records whether `sigma` is on PATH and which backends have a native
-target, and `yar2sig query` covers native conversion. With `sigma` available,
-four backends (Elastic, Splunk, Kusto, QRadar) can convert natively; Carbon
+does **not** run `sigma-cli` conversion, so the benchmark is deterministic and
+offline; it only probes `sigma list targets` when `sigma` is on PATH;
+the report records whether `sigma` is on PATH, which native targets the
+installed CLI reports (`sigma list targets`), and `yar2sig query` covers native
+conversion. An installed `sigma-cli` with the pinned `requirements.txt` reports
+the `lucene`, `splunk` and `q_radar_aql` targets; the `kusto` target additionally
+needs `pysigma-backend-kusto`, which is not pinned, so Kusto is reported as
+unavailable (`native_available: false`, shown as `plugin missing` on the
+benchmark page) and uses its fallback unless that plugin is installed. Carbon
 Black, SentinelOne and CrowdStrike always use the fallback.
+
+The fallback for Kusto uses `contains_cs` for case-sensitive patterns and
+`contains` for `nocase`; QRadar AQL uses `LIKE` and `ILIKE` the same way. The
+remaining five fallbacks have only case-insensitive search operators and are
+reported as such (`case_sensitive_fallback: false`,
+`case_sensitive_patterns: 0`). The report also counts case-sensitive and
+case-insensitive patterns across the corpus.
 
 ## Current result
 
@@ -163,6 +208,8 @@ YARA -> Sigma fidelity: 14 rules, 42 patterns (pipeline sysmon)
   patterns: 34 exact (81%), 8 approximate (19%), 0 unmapped (0%)
     text 37 / regex 3 / hex 2
   conditions: 11 of 14 exact (79%); 3 approximated
+  case sensitivity: 33 case-sensitive patterns, 9 case-insensitive patterns
+  case-sensitive fallback: kusto (33 patterns), qradar (33 patterns); all other fallbacks are case-insensitive
   round trip (Sigma -> YARA): 14 of 14 rules parse and keep every text pattern (37 of 37 values)
   modifiers mapped: base64 1, dotall 1, nocase 7, wide 3
   modifiers not mapped: fullword 1, xor 1
@@ -173,7 +220,7 @@ YARA -> Sigma fidelity: 14 rules, 42 patterns (pipeline sysmon)
     1 x $pool at 0 or $wallet
     1 x filesize < 2MB and all of them
   condition constructs seen: N of them (N > 1), at, filesize, occurrence count (#), parentheses, wildcard selector (of (...))
-  backends (fallback queries; sigma-cli not run):
+  backends (fallback queries; sigma-cli conversion not run):
     elasticsearch  Elastic (Lucene/KQL)                   14/14 rules, 42/42 patterns
     splunk         Splunk SPL                             14/14 rules, 42/42 patterns
     kusto          Microsoft Sentinel / Defender (KQL)    14/14 rules, 42/42 patterns
@@ -181,13 +228,16 @@ YARA -> Sigma fidelity: 14 rules, 42 patterns (pipeline sysmon)
     carbonblack    VMware Carbon Black                    14/14 rules, 42/42 patterns
     sentinelone    SentinelOne Deep Visibility            14/14 rules, 42/42 patterns
     crowdstrike    CrowdStrike Falcon                     14/14 rules, 42/42 patterns
-  native conversion available: sigma-cli on PATH
+  native conversion available: sigma-cli not on PATH
   components: patterns 81%, conditions 79%, round trip 100%, backends 100%
   fidelity score: 86/100
 ```
 
-`native conversion available` depends on the machine; `sigma-cli` is not run
-by the benchmark either way.
+`native conversion available` depends on the machine: CI has no `sigma-cli`, so
+the published artifact shows `not on PATH`. On a machine with a working
+`sigma-cli` the line lists the targets it reports from `sigma list targets`;
+`sigma-cli` conversion is not run by the benchmark either way; only
+`sigma list targets` is probed when a working `sigma-cli` is on PATH.
 
 ## Public corpus result
 
@@ -200,6 +250,8 @@ YARA -> Sigma fidelity: 12923 rules (12920 measured, 3 skipped), 26886 patterns 
   patterns: 6523 exact (24%), 20363 approximate (76%), 0 unmapped (0%)
     text 14644 / regex 326 / hex 11916
   conditions: 1958 of 12920 exact (15%); 10962 approximated
+  case sensitivity: 13051 case-sensitive patterns, 13835 case-insensitive patterns
+  case-sensitive fallback: kusto (13051 patterns), qradar (13051 patterns); all other fallbacks are case-insensitive
   round trip (Sigma -> YARA): 12911 of 12920 rules parse and keep every text pattern (14359 of 14644 values)
   modifiers mapped: nocase 1919, wide 1552
   modifiers not mapped: fullword 5747, wide 140
@@ -210,7 +262,7 @@ YARA -> Sigma fidelity: 12923 rules (12920 measured, 3 skipped), 26886 patterns 
     malware/MALW_Furtim.yar#_84b76d..._0: Rule exceeds maximum pattern count (500)
     malware/MALW_Furtim.yar#_370c43..._1: Rule exceeds maximum pattern count (500)
     utils/suspicious_strings.yar#Obfuscated_Strings: Rule exceeds maximum pattern count (500)
-  backends (fallback queries; sigma-cli not run):
+  backends (fallback queries; sigma-cli conversion not run):
     elasticsearch  Elastic (Lucene/KQL)                   12920/12920 rules, 26886/26886 patterns
     splunk         Splunk SPL                             12920/12920 rules, 26886/26886 patterns
     kusto          Microsoft Sentinel / Defender (KQL)    12920/12920 rules, 26886/26886 patterns
@@ -218,9 +270,14 @@ YARA -> Sigma fidelity: 12923 rules (12920 measured, 3 skipped), 26886 patterns 
     carbonblack    VMware Carbon Black                    12920/12920 rules, 26886/26886 patterns
     sentinelone    SentinelOne Deep Visibility            12920/12920 rules, 26886/26886 patterns
     crowdstrike    CrowdStrike Falcon                     12920/12920 rules, 26886/26886 patterns
+  native conversion available: sigma-cli not on PATH
   components: patterns 24%, conditions 15%, round trip 100%, backends 100%
   fidelity score: 45/100
 ```
+
+The public report above is abridged: the long `conditions not expressed
+exactly` list (every approximated condition, with counts) and the full skipped
+rule names are in the JSON artifact linked from the benchmark page.
 
 The public score is much lower than the embedded score because YARA-Rules/rules
 is a file and memory scanning corpus, not a log-event corpus: 11,916 of its
@@ -232,15 +289,33 @@ commit; the embedded `--min-score 75` gate is the stricter one.
 
 ## Known semantic limits
 
-- **Case sensitivity.** YARA text strings are case-sensitive by default; Sigma
-  string matching is case-insensitive by default. `|cased` is not emitted: the
-  Elasticsearch Lucene and Splunk backends pinned in `requirements.txt` do not
-  define case-sensitive expressions, so a `|cased` selection would fail native
-  conversion and fall back, and the fallback queries are case-insensitive for
-  most backends as well. Selective per-backend case sensitivity (for example
-  `contains_cs` for Kusto or `LIKE` for QRadar in the fallback queries) is left
-  as a documented gap. `nocase` strings, and regexes without `i`, are therefore
-  the only case-exact ones.
+- **Case sensitivity.** YARA text strings are case-sensitive by default, so a
+  pattern with letters carries Sigma's `|cased`; `nocase` stays on Sigma's
+  default case-insensitive matching, and digit/punctuation-only patterns need
+  no modifier. In fallbacks, only Kusto (`contains_cs` vs `contains`) and
+  QRadar AQL (`LIKE` vs `ILIKE`) can express case sensitivity; the other five
+  fallbacks have no case-sensitive substring operator and remain
+  case-insensitive. The native targets pinned in `requirements.txt` (Lucene,
+  Splunk, QRadar AQL) also reject `|cased`; `yar2sig query` removes the
+  modifier before native conversion so the native query still runs, but it is
+  case-insensitive. `yar2sig convert` keeps `|cased` in the Sigma rule, so a
+  manual `sigma convert` with those pinned plugins needs a newer backend that
+  implements `|cased`, or the modifier removed. This is the main remaining
+  case gap; use the QRadar/Kusto fallback (no `sigma-cli`) for a case-sensitive
+  fallback query.
+- **Fallback value escaping.** Lucene-style fallbacks escape query special
+  characters and whitespace; Kusto escapes quotes, backslashes and control
+  characters; QRadar escapes `\`, `'`, `%` and `_`. Splunk search strings
+  cannot escape a literal `*` or `?`, so those characters act as wildcards in
+  the Splunk fallback. Fallbacks also do not interpret YARA regex syntax; a
+  regex pattern is matched as its literal source text, which is why regex
+  patterns count as approximate.
+- **Native target availability.** A backend can declare a `sigma-cli` target
+  while its plugin is not installed. `kusto` is declared but
+  `pysigma-backend-kusto` is not in `requirements.txt`; the report runs
+  `sigma list targets` and marks targets it does not see as `plugin missing`
+  (the JSON field is `native_available: false`) instead of counting them as
+  available.
 - **Byte semantics.** YARA matches bytes in files; Sigma matches fields in log
   events. Hex patterns, `filesize`, `at`, `in` and integer reads have no
   direct equivalent; they are emitted with a warning or approximated.
@@ -257,7 +332,7 @@ commit; the embedded `--min-score 75` gate is the stricter one.
   rather than generating a huge condition.
 - **Backends.** The benchmark covers fallback query generation, not native
   `sigma-cli` output or per-backend field mapping. Each backend's fallback
-  field is fixed by `src/backends.rs`.
+  field and case-sensitivity capability are fixed by `src/backends.rs`.
 - **Corpus.** Fourteen rules are a coverage check, not a statistical sample of
   real rulesets; use `--corpus` with a public corpus for a larger measurement,
   and read the report as a list of mapped and unmapped constructs rather than
@@ -272,11 +347,13 @@ use yar2sig::fidelity::{embedded_corpus, run};
 
 let report = run(&embedded_corpus(), "sysmon", "embedded")?;
 println!("{}", report.to_text());
-let json = report.to_json(); // schema_version 1.1: corpus.measured_rules, skipped[]
+let json = report.to_json(); // schema_version 1.2: case coverage, backend case fields, skipped[]
 ```
 
 `load_corpus(path)` reads a file or directory of `.yar` / `.yara` files and
 splits multi-rule files into one entry per rule; `FidelityReport` exposes
-`measured` and `skipped`. `condition_exact` and `map_pattern` in
+`measured`, `skipped`, `case` and per-backend `case_sensitive_fallback` /
+`case_sensitive_patterns`. `condition_exact` and `map_pattern` in
 `yar2sig::emitter` expose the per-rule classification the report is built
-from.
+from. `backends::patterns_for(&parsed)` builds the `QueryPattern` list with
+YARA case sensitivity for `generate_query_patterns`.

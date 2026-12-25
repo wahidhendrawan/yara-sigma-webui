@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>yar2sig — Conversion Fidelity Benchmark</title>
+<meta name="description" content="Live conversion fidelity benchmark for yar2sig: embedded corpus and pinned public YARA-Rules/rules corpus, refreshed weekly.">
+<style>
+  :root {
+    --bg: #0a0f0d; --card: #101a16; --text: #e6f5ec; --muted: #93b0a1;
+    --accent: #34d399; --accent2: #f59e0b; --border: #1e3a2c; --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: linear-gradient(180deg, #0a0f0d 0%, #0c1512 100%); color: var(--text);
+    line-height: 1.6;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 48px 24px 96px; }
+  header { margin-bottom: 32px; }
+  .badge {
+    display: inline-block; background: var(--card); border: 1px solid var(--border);
+    color: var(--accent); padding: 4px 12px; border-radius: 20px; font-size: 13px;
+    margin-bottom: 16px; font-weight: 600;
+  }
+  h1 { font-size: 2.2rem; margin: 0 0 12px; letter-spacing: -0.02em; }
+  .tagline { color: var(--muted); font-size: 1.05rem; max-width: 720px; }
+  .back { color: var(--accent); text-decoration: none; font-size: 0.9rem; }
+  .notice {
+    background: rgba(52, 211, 153, 0.08); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 20px; margin: 24px 0; font-size: 0.92rem; color: var(--muted);
+  }
+  .notice strong { color: var(--text); }
+  .notice.error { background: rgba(248, 113, 113, 0.08); border-color: #5b2a2a; }
+  .report {
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 24px 26px; margin: 24px 0;
+  }
+  .report-head { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; align-items: baseline; }
+  .report h2 { margin: 0; font-size: 1.35rem; }
+  .meta { color: var(--muted); font-size: 0.88rem; }
+  .score-row { display: flex; gap: 16px; flex-wrap: wrap; margin: 20px 0 8px; }
+  .score {
+    background: rgba(52, 211, 153, 0.08); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px 22px; min-width: 190px;
+  }
+  .score .value { font-size: 2rem; font-weight: 700; color: var(--accent); line-height: 1.1; }
+  .score .label { color: var(--muted); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.06em; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0; }
+  .metric { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .metric .value { font-size: 1.3rem; font-weight: 700; }
+  .metric .label { color: var(--muted); font-size: 0.82rem; }
+  h3 { font-size: 1rem; margin: 24px 0 10px; color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  code {
+    background: rgba(255,255,255,0.06); padding: 2px 6px; border-radius: 4px;
+    font-size: 0.85em; font-family: 'SF Mono', Consolas, monospace;
+  }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    background: rgba(255,255,255,0.05); border: 1px solid var(--border);
+    padding: 2px 8px; border-radius: 6px; font-size: 0.78rem; color: var(--muted);
+  }
+  .chip.warn { border-color: #5b4a1f; color: var(--accent2); }
+  .links a { color: var(--accent); text-decoration: none; margin-right: 14px; }
+  .links a:hover { text-decoration: underline; }
+  footer { color: var(--muted); font-size: 0.85rem; margin-top: 48px; }
+  footer a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <span class="badge">📊 Live benchmark</span>
+    <h1>yar2sig — Conversion Fidelity Benchmark</h1>
+    <p class="tagline">How much of a YARA rule survives the conversion to Sigma, the round trip back to YARA, and each backend's fallback query. This page is refreshed weekly by the <code>Deploy Landing Page to Pages</code> workflow and on every docs change.</p>
+    <p><a class="back" href="index.html">← Back to the project overview</a></p>
+  </header>
+
+  <div id="status" class="notice">Loading the latest published benchmark reports…</div>
+  <div id="reports"></div>
+
+  <footer>
+    <p>Reports are published by GitHub Actions from <code>main</code>. The benchmark never runs <code>sigma-cli</code> conversion (it only probes <code>sigma list targets</code> when sigma is on PATH) and never redistributes the public corpus; see the <a href="https://github.com/wahidhendrawan/yara-sigma-webui/blob/main/docs/fidelity.md">fidelity documentation</a> for the scoring weights, construct coverage and known limitations.</p>
+    <p><a href="index.html">Project overview</a> · <a href="https://github.com/wahidhendrawan/yara-sigma-webui">GitHub repository</a></p>
+  </footer>
+</div>
+<script>
+const SOURCES = [
+  {
+    key: "embedded",
+    title: "Embedded corpus",
+    description: "14 rules written for the benchmark: one witness for each known mapping gap.",
+    summary: "benchmarks/embedded-summary.json",
+    full: "benchmarks/embedded.json"
+  },
+  {
+    key: "public",
+    title: "Public corpus — YARA-Rules/rules",
+    description: "Pinned public corpus at commit 0f93570194a80d2f2032869055808b0ddcdfb360, measured rule by rule.",
+    summary: "benchmarks/public-summary.json",
+    full: "benchmarks/public.json"
+  }
+];
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function num(value) {
+  return Number(value ?? 0).toLocaleString("en-US");
+}
+
+function metric(label, value) {
+  return `<div class="metric"><div class="value">${esc(value)}</div><div class="label">${esc(label)}</div></div>`;
+}
+
+function mapRows(map, limit) {
+  const rows = Object.entries(map || {}).sort((a, b) => b[1] - a[1]);
+  if (!rows.length) return `<p class="meta">none</p>`;
+  const shown = limit ? rows.slice(0, limit) : rows;
+  const more = limit && rows.length > limit ? `<p class="meta">… and ${rows.length - limit} more in the full JSON report.</p>` : "";
+  return `<div class="chips">${shown.map(([k, v]) => `<span class="chip">${esc(k)} ${num(v)}</span>`).join("")}</div>${more}`;
+}
+
+function renderReport(source, data) {
+  const corpus = data.corpus || {};
+  const breakdown = data.breakdown || {};
+  const patterns = data.patterns || {};
+  const conditions = data.conditions || {};
+  const modifiers = data.modifiers || {};
+  const caseInfo = data.case || {};
+  const roundTrip = data.round_trip || {};
+  const backends = data.backends || [];
+  const native = data.native || {};
+  const nativeStatus = (backend) => {
+    if (!backend.native_capable) return "fallback only";
+    if (backend.native_available) return "available";
+    if (!native.sigma_cli) return "sigma-cli not installed";
+    return (native.targets || []).length ? "plugin missing" : "sigma-cli unavailable";
+  };
+  const backendRows = backends.map((b) => `
+    <tr>
+      <td><strong>${esc(b.label)}</strong><br><code>${esc(b.backend)}</code></td>
+      <td>${esc(nativeStatus(b))}</td>
+      <td class="num">${num(b.queries)} / ${num(corpus.measured_rules)} rules</td>
+      <td class="num">${num(b.patterns_covered)} / ${num(patterns.total)} patterns</td>
+      <td>${b.case_sensitive_fallback ? `<span class="chip">${num(b.case_sensitive_patterns)} case-sensitive</span>` : `<span class="chip warn">case-insensitive</span>`}</td>
+    </tr>`).join("");
+  const constructs = Object.entries(conditions.constructs || {}).map(([k, v]) => `<span class="chip">${esc(k)} ${num(v)}</span>`).join("") || "none";
+  return `
+    <section class="report" id="${esc(source.key)}">
+      <div class="report-head">
+        <h2>${esc(source.title)}</h2>
+        <div class="meta">${esc(source.description)}</div>
+      </div>
+      <div class="score-row">
+        <div class="score"><div class="value">${num(data.score)} / 100</div><div class="label">Fidelity score</div></div>
+        <div class="score"><div class="value">${num(corpus.measured_rules)}</div><div class="label">Measured rules${corpus.skipped_rules ? ` (${num(corpus.skipped_rules)} skipped)` : ""}</div></div>
+        <div class="score"><div class="value">${num(patterns.total)}</div><div class="label">Patterns</div></div>
+      </div>
+      <div class="grid">
+        ${metric("Patterns exact", `${num(breakdown.patterns)}%`)}
+        ${metric("Conditions exact", `${num(breakdown.conditions)}%`)}
+        ${metric("Round trip", `${num(breakdown.round_trip)}%`)}
+        ${metric("Backends", `${num(breakdown.backends)}%`)}
+      </div>
+      <h3>Patterns</h3>
+      <p class="meta">${num(patterns.exact)} exact · ${num(patterns.approximate)} approximate · ${num(patterns.unmapped)} unmapped — text ${num(patterns.text)}, regex ${num(patterns.regex)}, hex ${num(patterns.hex)}</p>
+      <h3>Conditions</h3>
+      <p class="meta">${num(conditions.exact)} of ${num(conditions.total)} exact (${num(data.breakdown?.conditions)}%); ${num(conditions.approximate)} approximated. Constructs seen:</p>
+      <div class="chips">${constructs}</div>
+      <h3>Case sensitivity</h3>
+      <p class="meta">${num(caseInfo.sensitive_patterns)} case-sensitive and ${num(caseInfo.insensitive_patterns)} case-insensitive patterns. Fallback queries preserve case on: ${(caseInfo.fallback_backends || []).map((b) => `<code>${esc(b)}</code>`).join(", ") || "none"}. Other fallbacks are case-insensitive; pinned native targets strip <code>|cased</code> before conversion.</p>
+      <h3>Round trip</h3>
+      <p class="meta">${num(roundTrip.ok)} of ${num(roundTrip.rules)} rules parse and keep every text pattern; ${num(roundTrip.values_recalled)} of ${num(roundTrip.values_expected)} values recalled.</p>
+      <h3>Modifiers mapped</h3>
+      ${mapRows(modifiers.mapped)}
+      <h3>Modifiers not mapped</h3>
+      ${mapRows(modifiers.unmapped)}
+      <h3>Approximations</h3>
+      ${mapRows(modifiers.approximations)}
+      <h3>Backends</h3>
+      <table>
+        <tr><th>Backend</th><th>Native (sigma-cli)</th><th>Fallback coverage</th><th>Patterns</th><th>Fallback case</th></tr>
+        ${backendRows}
+      </table>
+      <p class="meta" style="margin-top:10px;">Native targets reported by sigma-cli: ${(native.targets || []).map((t) => `<code>${esc(t)}</code>`).join(", ") || "none"}. Fallback queries are measured; sigma-cli conversion is not run by the benchmark.</p>
+      <p class="links" style="margin-top:16px;">
+        <a href="${esc(source.full)}">Full JSON report</a>
+        <a href="${esc(source.summary)}">Summary JSON</a>
+        <a href="https://github.com/wahidhendrawan/yara-sigma-webui/blob/main/docs/fidelity.md">Scoring and limits</a>
+      </p>
+      ${corpus.skipped_rules ? `<p class="meta">Skipped rules: ${num(corpus.skipped_rules)} (listed in the full JSON report).</p>` : ""}
+    </section>`;
+}
+
+async function main() {
+  const status = document.getElementById("status");
+  const container = document.getElementById("reports");
+  const results = await Promise.all(SOURCES.map(async (source) => {
+    try {
+      const response = await fetch(source.summary, { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return { source, data: await response.json() };
+    } catch (error) {
+      return { source, error: error.message };
+    }
+  }));
+  const ok = results.filter((result) => result.data);
+  if (!ok.length) {
+    status.className = "notice error";
+    status.innerHTML = "<strong>The benchmark report has not been published yet.</strong> Run the <code>Deploy Landing Page to Pages</code> workflow, or generate the reports locally with <code>yar2sig fidelity --format json</code>.";
+    return;
+  }
+  status.style.display = "none";
+  container.innerHTML = results.map((result) => result.data
+    ? renderReport(result.source, result.data)
+    : `<div class="notice error">Could not load ${esc(result.source.title)}: ${esc(result.error)}</div>`).join("");
+}
+
+main().catch((error) => {
+  const status = document.getElementById("status");
+  status.className = "notice error";
+  status.textContent = `Could not load the benchmark reports: ${error.message}`;
+});
+</script>
+</body>
+</html>

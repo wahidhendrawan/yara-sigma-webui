@@ -122,7 +122,7 @@ fn convert_request(
         rule = emitter::to_detection_rules(&rule, attack)?;
     }
     let sigma_yaml = serde_yaml_ng::to_string(&rule).map_err(|e| Error(e.to_string()))?;
-    let query = backends::generate_query(backend, &rule, &parsed.values())
+    let query = backends::generate_query_patterns(backend, &rule, &backends::patterns_for(&parsed))
         .map_err(|BackendBusy| ApiError::Busy)?;
     Ok(json!({
         "sigma": sigma_yaml,

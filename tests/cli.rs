@@ -335,14 +335,14 @@ fn fidelity_report_gate_and_custom_corpus() {
     assert_eq!(code, 0);
     assert!(out.starts_with("YARA -> Sigma fidelity: 14 rules"));
     assert!(out.contains("fidelity score:"));
-    assert!(out.contains("backends (fallback queries; sigma-cli not run)"));
+    assert!(out.contains("backends (fallback queries; sigma-cli conversion not run)"));
     assert!(out.contains("conditions not expressed exactly:"));
     assert!(out.contains("modifiers not mapped:"));
 
     let (code, out, _) = run(&["fidelity", "--format", "json"]);
     assert_eq!(code, 0);
     let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["schema_version"], "1.1");
+    assert_eq!(report["schema_version"], "1.2");
     assert_eq!(report["corpus"]["source"], "embedded");
     assert_eq!(report["corpus"]["rules"], 14);
     assert_eq!(report["corpus"]["measured_rules"], 14);
@@ -419,7 +419,7 @@ fn query_fallback_and_native() {
         Some(&dir),
     );
     assert_eq!(code, 0);
-    assert!(out.starts_with("DeviceProcessEvents | where ProcessCommandLine contains"));
+    assert!(out.starts_with("DeviceProcessEvents | where ProcessCommandLine contains_cs"));
     let (code, _, err) = run(&["query", "samples/malware.yar", "-b", "nope"]);
     assert_eq!(code, 2);
     assert!(err.contains("possible values"));

@@ -56,8 +56,8 @@ pub enum PatternFidelity {
 /// How one YARA string declaration maps into a Sigma selection.
 #[derive(Debug, Clone, Default)]
 pub struct PatternMapping {
-    /// Modifiers for the Sigma field key: `wide` and `base64offset` before
-    /// `contains`; regex flags (`i`, `m`, `s`) after `re`.
+    /// Modifiers for the Sigma field key: `wide`, `base64offset` and `cased`
+    /// before `contains`; regex flags (`i`, `m`, `s`) after `re`.
     pub sigma_modifiers: Vec<&'static str>,
     /// Modifiers with no Sigma equivalent.
     pub unmapped: Vec<String>,
@@ -80,11 +80,13 @@ impl PatternMapping {
 ///
 /// `ascii` and `private` do not change what a pattern matches. `nocase`
 /// matches Sigma's default case-insensitive string matching, so it adds no
-/// modifier; the case-sensitivity gap of a plain YARA string (case-sensitive
-/// by default) is a property of the target backend, not a modifier. `wide`,
-/// `base64` and `base64wide` map to `wide` / `base64offset`; `xor`, `fullword`
-/// and a custom base64 alphabet have no Sigma equivalent. A regex carries
-/// `i`, `m` and `s` flags. A hex pattern has no byte-level equivalent.
+/// modifier. A plain YARA text string is case-sensitive, so a pattern with at
+/// least one cased letter gets Sigma's `|cased`; patterns made only of digits
+/// or punctuation carry no case and need no modifier. `wide`, `base64` and
+/// `base64wide` map to `wide` / `base64offset`; `xor`, `fullword` and a custom
+/// base64 alphabet have no Sigma equivalent. A regex carries `i`, `m` and `s`
+/// flags (regexes are case-sensitive unless `i`). A hex pattern has no
+/// byte-level equivalent.
 pub fn map_pattern(entry: &crate::parser::StringEntry) -> PatternMapping {
     let has = |name: &str| entry.modifiers.iter().any(|m| m == name);
     let mut mapping = PatternMapping::default();
@@ -173,6 +175,16 @@ pub fn map_pattern(entry: &crate::parser::StringEntry) -> PatternMapping {
             }
             _ => {}
         }
+    }
+    // YARA text strings are case-sensitive by default; Sigma's default is
+    // case-insensitive. Only emit `cased` when a letter could change case.
+    if !has("nocase")
+        && entry
+            .value
+            .chars()
+            .any(|c| c.is_uppercase() || c.is_lowercase())
+    {
+        mapping.sigma_modifiers.push("cased");
     }
     // Transformations run before the comparison modifier: wide, then base64offset.
     mapping.sigma_modifiers.sort_by_key(|m| match *m {
@@ -994,9 +1006,11 @@ rule TestRule : malware {
     fn uses_all_mapped_fields() {
         let (rule, _) = convert("rule UrlRule {\n strings:\n  $url = \"http://evil.example.com/path\"\n condition:\n  $url\n}", "sysmon").unwrap();
         assert_eq!(rule["detection"]["condition"], "1 of sel1_*");
-        assert!(rule["detection"]["sel1_1"].get("Image|contains").is_some());
+        assert!(rule["detection"]["sel1_1"]
+            .get("Image|cased|contains")
+            .is_some());
         assert!(rule["detection"]["sel1_2"]
-            .get("CommandLine|contains")
+            .get("CommandLine|cased|contains")
             .is_some());
     }
 
@@ -1062,7 +1076,7 @@ rule TestRule : malware {
         .unwrap();
         assert_eq!(
             rule["detection"]["sel1"],
-            json!({"CommandLine|wide|contains": "powershell"})
+            json!({"CommandLine|wide|cased|contains": "powershell"})
         );
         assert_eq!(
             rule["detection"]["sel2"],
@@ -1070,11 +1084,11 @@ rule TestRule : malware {
         );
         assert_eq!(
             rule["detection"]["sel3"],
-            json!({"CommandLine|base64offset|contains": "dGVzdA=="})
+            json!({"CommandLine|base64offset|cased|contains": "dGVzdA=="})
         );
         assert_eq!(
             rule["detection"]["sel4"],
-            json!({"CommandLine|contains": "eval("})
+            json!({"CommandLine|cased|contains": "eval("})
         );
         assert!(report
             .iter()
@@ -1230,7 +1244,7 @@ rule TestRule : malware {
         .unwrap();
         assert_eq!(
             rule["detection"]["sel1"],
-            json!({"CommandLine|contains": "a\\*b\\?c"})
+            json!({"CommandLine|cased|contains": "a\\*b\\?c"})
         );
         assert_eq!(
             rule["detection"]["sel2"],
@@ -1238,21 +1252,71 @@ rule TestRule : malware {
         );
         assert_eq!(
             rule["detection"]["sel3"],
-            json!({"CommandLine|contains": "plain\\*"})
+            json!({"CommandLine|cased|contains": "plain\\*"})
         );
         // A backslash makes the pattern a path, which maps to three fields;
         // every selection carries the escaped backslash.
         assert_eq!(
             rule["detection"]["sel4_1"],
-            json!({"Image|contains": "foo\\\\"})
+            json!({"Image|cased|contains": "foo\\\\"})
         );
         assert_eq!(
             rule["detection"]["sel4_3"],
-            json!({"CommandLine|contains": "foo\\\\"})
+            json!({"CommandLine|cased|contains": "foo\\\\"})
         );
         assert_eq!(
             rule["detection"]["condition"],
             "sel1 and sel2 and sel3 and 1 of sel4_*"
+        );
+    }
+
+    #[test]
+    fn case_sensitivity_maps_to_cased_only_when_letters_can_change_case() {
+        let (rule, _) = convert(
+            r#"rule Case {
+ strings:
+  $sensitive = "PowerShell"
+  $insensitive = "PowerShell" nocase
+  $letterless = "10.0.0.5"
+  $wide = "cmd.exe" wide
+  $regex = /PowerShell/
+ condition:
+  all of them
+}"#,
+            "sysmon",
+        )
+        .unwrap();
+        assert_eq!(
+            rule["detection"]["sel1"],
+            json!({"CommandLine|cased|contains": "PowerShell"})
+        );
+        assert_eq!(
+            rule["detection"]["sel2"],
+            json!({"CommandLine|contains": "PowerShell"})
+        );
+        // Digits and punctuation have no letter case; no modifier is needed.
+        assert_eq!(
+            rule["detection"]["sel3"],
+            json!({"DestinationIp": "10.0.0.5"})
+        );
+        // `cmd.exe` is a path-like pattern and maps to three fields; every
+        // selection carries the transformation and case modifier.
+        assert_eq!(
+            rule["detection"]["sel4_1"],
+            json!({"Image|wide|cased|contains": "cmd.exe"})
+        );
+        assert_eq!(
+            rule["detection"]["sel4_3"],
+            json!({"CommandLine|wide|cased|contains": "cmd.exe"})
+        );
+        // A regex is case-sensitive by default and carries no `|cased`.
+        assert_eq!(
+            rule["detection"]["sel5"],
+            json!({"CommandLine|re": "PowerShell"})
+        );
+        assert_eq!(
+            rule["detection"]["condition"],
+            "sel1 and sel2 and sel3 and 1 of sel4_* and sel5"
         );
     }
 
@@ -1265,7 +1329,7 @@ rule TestRule : malware {
         .unwrap();
         assert_eq!(rule["detection"]["condition"], "1 of sel1_*");
         assert!(rule["detection"]["sel1_1"]
-            .get("PipeName|contains")
+            .get("PipeName|cased|contains")
             .is_some());
         let (rule, _) = convert(
             "rule U { strings: $u = \"Mozilla/5.0\" condition: $u }",
@@ -1273,7 +1337,7 @@ rule TestRule : malware {
         )
         .unwrap();
         assert!(rule["detection"]["sel1_1"]
-            .get("c-useragent|contains")
+            .get("c-useragent|cased|contains")
             .is_some());
         let (rule, _) = convert(
             "rule U { strings: $u = \"Mozilla/5.0\" condition: $u }",
@@ -1281,7 +1345,7 @@ rule TestRule : malware {
         )
         .unwrap();
         assert!(rule["detection"]["sel1"]
-            .get("CommandLine|contains")
+            .get("CommandLine|cased|contains")
             .is_some());
     }
 

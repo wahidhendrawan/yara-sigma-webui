@@ -59,16 +59,23 @@ docker compose up -d --build   # → http://127.0.0.1:8000
   a `--min-score` gate CI runs on every push. `scripts/fetch-public-corpus.sh`
   pins YARA-Rules/rules for a second CI job; both reports are published as
   workflow artifacts. See [`docs/fidelity.md`](docs/fidelity.md).
+  A [live benchmark page](https://wahidhendrawan.github.io/yara-sigma-webui/benchmark.html)
+  is refreshed weekly with the embedded and public scores.
 - **Faithful condition rewriting** — parentheses, `1 of ($a*)` / `all of ($a*)`
   selectors and `N of them` / `N of (...)` counts (YARA's "at least N",
   expanded to the OR of every combination) become exact Sigma conditions;
   `filesize`, `at`, `in`, occurrence counts, loops and `matches` stay
   approximated with a warning.
+- **Case-aware output** — YARA text strings are case-sensitive by default, so
+  patterns with letters carry Sigma's `|cased`; `nocase` stays on Sigma's
+  default case-insensitive matching. Backend fallbacks use case-sensitive
+  operators where they exist: Kusto `contains_cs` and QRadar AQL `LIKE`.
 - **Literal Sigma text** — `*`, `?` and `\` in YARA text patterns are escaped
   for Sigma and decoded by the reverse converter, so they match literally and
   survive the YARA → Sigma → YARA round trip.
 - **Safer fallback queries** — backend fallback queries escape quotes,
-  backslashes, Lucene special characters, and SQL-like wildcard characters.
+  backslashes, Lucene special characters and whitespace, Kusto control
+  characters, and SQL-like wildcard characters.
 - **YARA Sigma Studio** — focused YARA-to-Sigma workbench with `.yar` import,
   mapping pipeline selection, SIEM query backend selection, Sigma/Query/Report
   tabs, confidence metrics, copy/download actions, sample rules, and
@@ -242,19 +249,27 @@ the fallback query of each backend, instead of leaving the gaps undocumented:
 - **Pattern mapping** — text, regex and hex patterns; which YARA modifiers map
   (`wide`, `base64`, `nocase`, regex flags `i`/`m`/`s`) and which do not
   (`xor`, `fullword`, custom base64 alphabets, `ascii wide` together).
+- **Case sensitivity** — how many patterns are case-sensitive by default, and
+  which fallback queries preserve case (`contains_cs` for Kusto, `LIKE` for
+  QRadar AQL). The other fallbacks and the pinned native backends are
+  case-insensitive; `|cased` is stripped before native conversion there.
 - **Condition coverage** — exact forms (`any of them`, `all of them`,
   `$a and not $b`, `$a and ($b or $c)`, `1 of ($a*)`, `N of them`, ...) and
   the constructs that are only approximated (`filesize`, `at`, `in`, occurrence
   counts, integer reads, loops, `matches`, count expansions over 64 terms).
 - **Per-backend coverage** — every rule gets a fallback query for all seven
   backends, offline and deterministically; whether `sigma-cli` is on PATH and
-  which backends have a native target are reported separately.
+  which native targets it actually reports (`sigma list targets`) are
+  reported separately, so a declared target whose plugin is missing is not
+  counted as available.
 - **Public corpus** — `scripts/fetch-public-corpus.sh` downloads a pinned
   YARA-Rules/rules checkout at test time (not redistributed); `--corpus` reads
   it rule by rule, reports rules beyond the parser limits as `skipped`, and CI
   publishes both the embedded and public reports as artifacts.
-- **CI gate** — `--min-score N` exits 1 below the threshold; CI runs the
-  benchmark on every push and pull request.
+- **CI gate and publication** — `--min-score N` exits 1 below the threshold;
+  CI runs the benchmark on every push and pull request, and the Pages workflow
+  runs both gates weekly and publishes the scores to the
+  [benchmark page](https://wahidhendrawan.github.io/yara-sigma-webui/benchmark.html).
 
 Current result on the embedded corpus (`sysmon` pipeline): **86/100**, with 34
 of 42 patterns exact, 11 conditions exact of 14, and 14 of 14 round trips
@@ -275,7 +290,7 @@ The crate is not on crates.io; depend on it with
 ### YARA → Sigma
 
 ```rust
-use yar2sig::backends::generate_query;
+use yar2sig::backends::{generate_query_patterns, patterns_for};
 use yar2sig::parser::parse_yara_rule;
 use yar2sig::{available_pipelines, convert, convert_all};
 
@@ -286,8 +301,13 @@ println!("{:?}", available_pipelines());                 // ["linux", "proxy", "
 
 // native query for a backend (sigma-cli when on PATH, fallback otherwise)
 let parsed = parse_yara_rule(&text, 500, 10_000)?;
-println!("{}", generate_query("splunk", &sigma_rule, &parsed.values())?);
+println!("{}", generate_query_patterns("kusto", &sigma_rule, &patterns_for(&parsed))?);
 ```
+
+`patterns_for` preserves YARA case sensitivity (text/regex without `nocase`)
+so Kusto and QRadar fallbacks use `contains_cs` / `LIKE`. The older
+`generate_query` / `generate_query_with` take plain strings and treat them as
+case-insensitive.
 
 ### Sigma → YARA (Reverse)
 
@@ -352,13 +372,24 @@ To add a new pipeline (e.g. for Zeek, Okta, AWS CloudTrail), drop a new
 |---|---|---|
 | Elastic (Lucene/KQL) | ✅ `lucene` | `message` |
 | Splunk SPL | ✅ `splunk` | `_raw` |
-| Microsoft Sentinel / Defender (KQL) | ✅ `kusto` | `ProcessCommandLine` |
+| Microsoft Sentinel / Defender (KQL) | `kusto` (needs `pysigma-backend-kusto`) | `ProcessCommandLine` |
 | IBM QRadar AQL | ✅ `q_radar_aql` | `payload` |
 | VMware Carbon Black | fallback | `process_cmdline` |
 | SentinelOne Deep Visibility | fallback | `SrcProcCmdLine` |
 | CrowdStrike Falcon | fallback | `CommandLine` |
 
-Install `sigma-cli` + the relevant backend plugin for native conversion.
+Install `sigma-cli` + the relevant backend plugin for native conversion. The
+Docker image pins the Elasticsearch, Splunk and QRadar AQL plugins
+(`requirements.txt`); the Kusto target needs `pysigma-backend-kusto`, which is
+not pinned, so Kusto uses its fallback unless you install that plugin.
+
+**Case sensitivity:** YARA text/regex patterns are case-sensitive unless they
+carry `nocase`, and the emitted Sigma rule marks them with `|cased`. The pinned
+Lucene, Splunk and QRadar AQL backends do not implement `|cased`, so
+`yar2sig query` removes it before native conversion (the native query is then
+case-insensitive); the rest of the fallbacks are also case-insensitive. Kusto
+(`contains_cs`) and QRadar AQL (`LIKE`) fallbacks do preserve case. This is
+reported per backend by `yar2sig fidelity`.
 
 Each native conversion runs `sigma-cli` as a subprocess. `YAR2SIG_SIGMA_CONCURRENCY`
 caps how many run at once per server process (default: CPU count; the Docker
@@ -378,7 +409,9 @@ GitHub Actions CI runs `cargo fmt --check`, clippy, the tests, the embedded
 fidelity benchmark (`yar2sig fidelity --min-score 75`), a public-corpus
 benchmark (`scripts/fetch-public-corpus.sh` then `--min-score 40`) that
 publishes `fidelity-embedded-report` and `fidelity-public-report` artifacts, a
-CLI smoke test, and a Docker image build + healthcheck.
+CLI smoke test, and a Docker image build + healthcheck. The Pages workflow also
+runs both benchmarks on a weekly schedule and publishes the
+[live benchmark page](https://wahidhendrawan.github.io/yara-sigma-webui/benchmark.html).
 
 ---
 

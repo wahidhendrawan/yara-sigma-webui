@@ -127,6 +127,23 @@ async fn returns_quality_and_parsed_metadata() {
 }
 
 #[tokio::test]
+async fn case_sensitive_strings_are_emitted_with_cased() {
+    let rule = "rule Case {\n strings:\n  $a = \"PowerShell\"\n  $b = \"hidden\" nocase\n  $c = \"10.0.0.5\"\n condition:\n  all of them\n}";
+    let (status, _, body) =
+        post(json!({"rule": rule, "pipeline": "sysmon", "backend": "splunk"})).await;
+    assert_eq!(status, 200);
+    let sigma = sigma(&body);
+    assert!(sigma["detection"]["sel1"]
+        .get("CommandLine|cased|contains")
+        .is_some());
+    assert!(sigma["detection"]["sel2"]
+        .get("CommandLine|contains")
+        .is_some());
+    // A letterless IP has no case to preserve, so its `equals` key stays plain.
+    assert!(sigma["detection"]["sel3"].get("DestinationIp").is_some());
+}
+
+#[tokio::test]
 async fn security_headers_and_static_pages() {
     let (status, headers, text) = send(Request::get("/healthz").body(Body::empty()).unwrap()).await;
     assert_eq!(status, 200);

@@ -24,23 +24,25 @@
 - Extracts MITRE ATT&CK techniques from meta fields → tags
 - Generates detection selections per pattern with field/operator mapping
 - Escapes Sigma wildcards and backslashes (`\*`, `\?`, `\\`) in text values so YARA bytes match literally
+- Marks case-sensitive text patterns with Sigma's `|cased` (YARA's default; `nocase` keeps Sigma's case-insensitive matching)
 - Rewrites YARA conditions into Sigma conditions: flat `and`/`or`/`not`, parentheses, `any`/`all`/`N` `of them` and `of` selector sets with `*` wildcards; `N of` expands to the OR of N-combinations (capped at 64 terms)
 - Calculates quality score (0–100) based on pattern count, complexity, warnings
 - Adds `x_yar2sig` metadata block with confidence, review flag, warnings
 
 **Backends** (`src/backends.rs`)
 - Attempts native conversion via `sigma-cli` (if installed) targeting Elastic, Splunk, Kusto, QRadar, etc.
-- Falls back to escaped wildcard queries per backend (Lucene, SPL, KQL, SQL-like)
-- Maps each backend to fallback field + escape rules; concurrent `sigma-cli` runs are capped by `YAR2SIG_SIGMA_CONCURRENCY`
+- Falls back to escaped wildcard queries per backend (Lucene, SPL, KQL, SQL-like), using case-sensitive operators on Kusto (`contains_cs`) and QRadar (`LIKE`) and stripping `|cased` for pinned native targets that reject it
+- Maps each backend to fallback field, escape rules and case capability; concurrent `sigma-cli` runs are capped by `YAR2SIG_SIGMA_CONCURRENCY`
+- Probes `sigma list targets` so the fidelity report only counts native targets that are actually installed
 
 **Reverse converter** (`src/sig2yar.rs`)
 - Best-effort Sigma → YARA: scalar extraction, Sigma escape decoding (`\*`, `\?`, `\\`), wildcard/regex handling, boolean condition parsing, explicit warnings
 
 **Fidelity benchmark** (`src/fidelity.rs`, `fidelity/corpus/`)
 - Runs an embedded 14-rule corpus (or `--corpus DIR`, splitting multi-rule files and listing unparseable rules as skipped) through YARA → Sigma → YARA and every backend's fallback query
-- Reports exact / approximate / unmapped patterns, mapped and unmapped YARA modifiers, exact and approximated condition constructs, round-trip value recall and per-backend coverage
-- Weighted score (patterns 45%, conditions 25%, round trip 20%, backends 10%), `--min-score` CI gates, and JSON (schema 1.1) for tracking a corpus over time
-- `scripts/fetch-public-corpus.sh` downloads a pinned YARA-Rules/rules checkout for the public CI benchmark; reports are uploaded as workflow artifacts
+- Reports exact / approximate / unmapped patterns, mapped and unmapped YARA modifiers, case-sensitivity coverage, exact and approximated condition constructs, round-trip value recall and per-backend coverage
+- Weighted score (patterns 45%, conditions 25%, round trip 20%, backends 10%), `--min-score` CI gates, and JSON (schema 1.2) for tracking a corpus over time
+- `scripts/fetch-public-corpus.sh` downloads a pinned YARA-Rules/rules checkout for the public CI benchmark; reports are uploaded as workflow artifacts, and the weekly Pages workflow publishes the scores to `docs/benchmark.html`
 
 **CLI** (`src/cli.rs`) and **web server** (`src/web.rs`)
 - clap subcommands `convert`, `pipelines`, `query`, `reverse`, `fidelity`, `serve`

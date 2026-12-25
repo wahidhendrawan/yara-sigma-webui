@@ -20,7 +20,7 @@ use crate::parser::{self, DEFAULT_MAX_PATTERNS, DEFAULT_MAX_PATTERN_LENGTH};
 use crate::sig2yar::{self, ReverseOptions};
 use crate::Error;
 
-pub const SCHEMA_VERSION: &str = "1.1";
+pub const SCHEMA_VERSION: &str = "1.2";
 
 /// The built-in corpus: file name and YARA source, embedded at build time so
 /// the benchmark runs from the installed binary.
@@ -210,6 +210,15 @@ pub struct ConditionCoverage {
     pub approximated: BTreeMap<String, usize>,
 }
 
+/// How many YARA patterns are case-sensitive and how many are not.
+#[derive(Debug, Clone, Default)]
+pub struct CaseCoverage {
+    /// Text and regex patterns without `nocase`: case-sensitive in YARA.
+    pub sensitive_patterns: usize,
+    /// Patterns with `nocase`, plus hex byte patterns (no letter case).
+    pub insensitive_patterns: usize,
+}
+
 /// One backend's fallback coverage.
 #[derive(Debug, Clone)]
 pub struct BackendCoverage {
@@ -217,10 +226,15 @@ pub struct BackendCoverage {
     pub label: &'static str,
     /// The backend has a native `sigma-cli` target.
     pub native_capable: bool,
-    /// `sigma` was found on PATH when the benchmark ran.
+    /// The target was reported by `sigma list targets` when the benchmark ran.
     pub native_available: bool,
     pub queries: usize,
     pub patterns_covered: usize,
+    /// The fallback query has a case-sensitive substring operator.
+    pub case_sensitive_fallback: bool,
+    /// How many corpus patterns are matched case-sensitively by the fallback
+    /// (zero when the backend has no such operator).
+    pub case_sensitive_patterns: usize,
     pub failed_rules: Vec<String>,
 }
 
@@ -265,11 +279,14 @@ pub struct FidelityReport {
     pub hex_patterns: usize,
     pub modifiers: ModifierCoverage,
     pub conditions: ConditionCoverage,
+    pub case: CaseCoverage,
     pub round_trip_ok: usize,
     pub round_trip_values: usize,
     pub round_trip_expected: usize,
     pub backends: Vec<BackendCoverage>,
     pub sigma_cli: bool,
+    /// Targets reported by the installed sigma-cli (`sigma list targets`).
+    pub native_targets: Vec<String>,
     pub score: u8,
     pub pattern_score: u8,
     pub condition_score: u8,
@@ -360,13 +377,20 @@ pub fn run(
 ) -> Result<FidelityReport, Error> {
     // Fail early on an unknown pipeline, as `convert` does.
     let mapping = crate::load_mapping(pipeline)?;
-    let sigma_cli = backends::find_sigma().is_some();
+    let sigma = backends::find_sigma();
+    let sigma_cli = sigma.is_some();
+    let native_targets = sigma
+        .as_deref()
+        .and_then(backends::installed_targets)
+        .unwrap_or_default();
     let mut modifiers = ModifierCoverage::default();
     let mut conditions = ConditionCoverage::default();
+    let mut case = CaseCoverage::default();
     let mut rules_detail = Vec::new();
     let mut skipped: Vec<SkippedRule> = Vec::new();
     let mut measured_names: Vec<String> = Vec::new();
     let mut backends_rules: Vec<Vec<Option<usize>>> = vec![Vec::new(); backends::BACKENDS.len()];
+    let mut backend_case_sensitive: Vec<usize> = vec![0; backends::BACKENDS.len()];
     let (mut patterns, mut exact_patterns, mut approximate_patterns, mut unmapped_patterns) =
         (0, 0, 0, 0);
     let (mut text_patterns, mut regex_patterns, mut hex_patterns) = (0, 0, 0);
@@ -525,15 +549,35 @@ pub fn run(
         // Every backend's fallback query, without running sigma-cli: the
         // report is offline and deterministic and says whether native
         // conversion is available beside it.
-        let values = parsed.values();
+        let query_patterns = backends::patterns_for(&parsed);
+        for pattern in &query_patterns {
+            if pattern.case_sensitive {
+                case.sensitive_patterns += 1;
+            } else {
+                case.insensitive_patterns += 1;
+            }
+        }
         for (index, backend) in backends::BACKENDS.iter().enumerate() {
-            let covered = match backends::generate_query_with(None, backend.id, &sigma, &values) {
-                Ok(query) if !query.starts_with("# Unknown backend") => Some(
-                    values
-                        .iter()
-                        .filter(|value| !value.trim().is_empty())
-                        .count(),
-                ),
+            let covered = match backends::generate_query_with_patterns(
+                None,
+                backend.id,
+                &sigma,
+                &query_patterns,
+            ) {
+                Ok(query) if !query.starts_with("# Unknown backend") => {
+                    if backend.fallback_case_sensitive {
+                        backend_case_sensitive[index] += query_patterns
+                            .iter()
+                            .filter(|p| p.case_sensitive && !p.value.trim().is_empty())
+                            .count();
+                    }
+                    Some(
+                        query_patterns
+                            .iter()
+                            .filter(|p| !p.value.trim().is_empty())
+                            .count(),
+                    )
+                }
                 _ => None,
             };
             backends_rules[index].push(covered);
@@ -579,9 +623,13 @@ pub fn run(
                 backend: backend.id,
                 label: backend.label,
                 native_capable: backend.target.is_some(),
-                native_available: backend.target.is_some() && sigma_cli,
+                native_available: backend
+                    .target
+                    .is_some_and(|target| native_targets.iter().any(|t| t == target)),
                 queries: covered.len(),
                 patterns_covered: covered.iter().sum(),
+                case_sensitive_fallback: backend.fallback_case_sensitive,
+                case_sensitive_patterns: backend_case_sensitive[index],
                 failed_rules: backends_rules[index]
                     .iter()
                     .enumerate()
@@ -625,11 +673,13 @@ pub fn run(
         hex_patterns,
         modifiers,
         conditions,
+        case,
         round_trip_ok,
         round_trip_values,
         round_trip_expected,
         backends: backend_coverage,
         sigma_cli,
+        native_targets,
         score,
         pattern_score,
         condition_score,
@@ -693,6 +743,14 @@ impl FidelityReport {
                 "constructs": map_json(&self.conditions.constructs),
                 "approximated": map_json(&self.conditions.approximated),
             },
+            "case": {
+                "sensitive_patterns": self.case.sensitive_patterns,
+                "insensitive_patterns": self.case.insensitive_patterns,
+                "fallback_backends": self.backends.iter()
+                    .filter(|backend| backend.case_sensitive_fallback)
+                    .map(|backend| backend.backend)
+                    .collect::<Vec<_>>(),
+            },
             "round_trip": {
                 "rules": self.rules,
                 "ok": self.round_trip_ok,
@@ -706,11 +764,14 @@ impl FidelityReport {
                 "native_available": backend.native_available,
                 "queries": backend.queries,
                 "patterns_covered": backend.patterns_covered,
+                "case_sensitive_fallback": backend.case_sensitive_fallback,
+                "case_sensitive_patterns": backend.case_sensitive_patterns,
                 "failed_rules": backend.failed_rules,
             })).collect::<Vec<_>>(),
             "native": {
                 "sigma_cli": self.sigma_cli,
-                "note": "fallback queries are measured; sigma-cli is not run by the benchmark",
+                "targets": self.native_targets,
+                "note": "fallback queries are measured; sigma-cli conversion is not run (only list targets is probed when sigma is on PATH)",
             },
             "rules": self.rules_detail.iter().map(|rule| json!({
                 "source": rule.name,
@@ -770,6 +831,29 @@ impl FidelityReport {
             self.condition_score,
             self.conditions.approximate,
         ));
+        out.push_str(&format!(
+            "  case sensitivity: {} case-sensitive patterns, {} case-insensitive patterns\n",
+            self.case.sensitive_patterns, self.case.insensitive_patterns
+        ));
+        let case_backends: Vec<String> = self
+            .backends
+            .iter()
+            .filter(|backend| backend.case_sensitive_fallback)
+            .map(|backend| {
+                format!(
+                    "{} ({} patterns)",
+                    backend.backend, backend.case_sensitive_patterns
+                )
+            })
+            .collect();
+        if case_backends.is_empty() {
+            out.push_str("  case-sensitive fallback: none (all fallbacks are case-insensitive)\n");
+        } else {
+            out.push_str(&format!(
+                "  case-sensitive fallback: {}; all other fallbacks are case-insensitive\n",
+                case_backends.join(", ")
+            ));
+        }
         out.push_str(&format!(
             "  round trip (Sigma -> YARA): {} of {} rules parse and keep every text pattern ({} of {} values)\n",
             self.round_trip_ok,
@@ -836,7 +920,7 @@ impl FidelityReport {
                 ));
             }
         }
-        out.push_str("  backends (fallback queries; sigma-cli not run):\n");
+        out.push_str("  backends (fallback queries; sigma-cli conversion not run):\n");
         for backend in &self.backends {
             out.push_str(&format!(
                 "    {:<14} {:<38} {}/{} rules, {}/{} patterns{}\n",
@@ -855,10 +939,12 @@ impl FidelityReport {
         }
         out.push_str(&format!(
             "  native conversion available: sigma-cli {}\n",
-            if self.sigma_cli {
-                "on PATH"
+            if !self.sigma_cli {
+                "not on PATH".to_string()
+            } else if self.native_targets.is_empty() {
+                "on PATH (no targets detected)".to_string()
             } else {
-                "not on PATH"
+                format!("on PATH (targets: {})", self.native_targets.join(", "))
             }
         ));
         out.push_str(&format!(
@@ -939,6 +1025,33 @@ mod tests {
         assert_eq!(report.round_trip_ok, report.rules);
         assert_eq!(report.round_trip_values, report.round_trip_expected);
         assert_eq!(report.unmapped_patterns, 0);
+        // YARA text/regex patterns are case-sensitive by default and `nocase`
+        // patterns are not; the fallback preserves case only on Kusto and
+        // QRadar, never on the other five backends.
+        assert!(report.case.sensitive_patterns > 0);
+        assert!(report.case.insensitive_patterns > 0);
+        assert_eq!(
+            report.case.sensitive_patterns + report.case.insensitive_patterns,
+            report.patterns
+        );
+        for backend in &report.backends {
+            assert_eq!(
+                backend.case_sensitive_patterns,
+                if backend.case_sensitive_fallback {
+                    report.case.sensitive_patterns
+                } else {
+                    0
+                },
+                "{}",
+                backend.backend
+            );
+        }
+        assert!(report
+            .backends
+            .iter()
+            .filter(|backend| backend.case_sensitive_fallback)
+            .map(|backend| backend.backend)
+            .eq(["kusto", "qradar"]));
         // Both constructs with no Sigma equivalent are reported, not hidden.
         assert!(!report.conditions.approximated.is_empty());
         assert!(report.modifiers.unmapped.contains_key("fullword"));
@@ -952,6 +1065,25 @@ mod tests {
         assert_eq!(json["corpus"]["measured_rules"], json!(report.measured));
         assert_eq!(json["corpus"]["skipped_rules"], json!(0));
         assert_eq!(json["skipped"], json!([]));
+        assert_eq!(
+            json["case"]["sensitive_patterns"],
+            json!(report.case.sensitive_patterns)
+        );
+        assert_eq!(
+            json["case"]["fallback_backends"],
+            json!(["kusto", "qradar"])
+        );
+        assert_eq!(
+            json["backends"][2]["backend"], "kusto",
+            "backend order is stable"
+        );
+        assert_eq!(json["backends"][2]["case_sensitive_fallback"], json!(true));
+        assert_eq!(
+            json["backends"][2]["case_sensitive_patterns"],
+            json!(report.case.sensitive_patterns)
+        );
+        assert_eq!(json["backends"][0]["case_sensitive_fallback"], json!(false));
+        assert_eq!(json["backends"][0]["case_sensitive_patterns"], json!(0));
     }
 
     #[test]
